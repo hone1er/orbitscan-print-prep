@@ -1,0 +1,136 @@
+{
+  "id": "print-prep",
+  "name": "Print Prep, Orientation & Simulation",
+  "version": "0.1.0",
+  "category": "slicer",
+  "description": "Orients parts to hide supports off visible faces, prevents tall-part wobble, tunes walls/infill/supports/brim, optionally consults the workflow AI advisor, and simulates layer-by-layer printability before handing off to Bambu Studio / Auto-Print.",
+  "icon": "🧭",
+  "url": "http://127.0.0.1:8565",
+  "standalone_url": "http://127.0.0.1:8565",
+  "supports_reply": true,
+  "inputs": [
+    {
+      "name": "stl_base64",
+      "type": "mesh",
+      "required": false,
+      "description": "Calibrated .stl, .3mf, or .obj mesh (session or upstream-promoted)"
+    },
+    {
+      "name": "reference_photos",
+      "type": "images",
+      "required": false,
+      "description": "Optional sharpest reference photos for AI cosmetic-surface reasoning"
+    },
+    {
+      "name": "dimensions_mm",
+      "type": "json",
+      "required": false,
+      "description": "Bounding box dimensions in millimeters"
+    },
+    {
+      "name": "artifacts_in",
+      "type": "artifacts",
+      "required": false,
+      "description": "Optional forwarded artifacts from upstream pipeline steps"
+    },
+    {
+      "name": "upstream",
+      "type": "json",
+      "required": false,
+      "description": "Optional upstream step outputs and metadata"
+    }
+  ],
+  "outputs": [
+    {"name": "oriented_model", "type": "string", "description": "Oriented STL filename"},
+    {"name": "oriented_3mf", "type": "string", "description": "Oriented 3MF filename with embedded print-prep metadata"},
+    {"name": "print_plan", "type": "string", "description": "Full orientation and slicer plan JSON filename"},
+    {"name": "simulation_report", "type": "string", "description": "Layer-by-layer simulation report JSON filename"},
+    {"name": "orientation_preview", "type": "string", "description": "4-panel orientation preview PNG filename"},
+    {"name": "material", "type": "string", "description": "Selected filament material"},
+    {"name": "layer_height_mm", "type": "string", "description": "Recommended layer height (mm)"},
+    {"name": "walls", "type": "string", "description": "Recommended wall loop count"},
+    {"name": "infill_pct", "type": "string", "description": "Recommended infill percentage"},
+    {"name": "infill_pattern", "type": "string", "description": "Recommended infill pattern"},
+    {"name": "support_type", "type": "string", "description": "Recommended support style"},
+    {"name": "brim_mm", "type": "string", "description": "Recommended brim width (mm)"},
+    {"name": "readiness_verdict", "type": "string", "description": "Simulation verdict: PASS, WARN, or FAIL"},
+    {"name": "ready_to_print", "type": "boolean", "description": "True when verdict passes configured gate"},
+    {"name": "cosmetic_support_pct", "type": "number", "description": "Share of visible cosmetic face area touching supports"},
+    {"name": "wobble_risk", "type": "string", "description": "Tall-part wobble risk: low, moderate, or high"},
+    {"name": "support_waste_pct", "type": "number", "description": "Estimated support filament share (%)"},
+    {"name": "summary_text", "type": "string", "description": "Concise print-prep summary for downstream notes"}
+  ],
+  "events": [
+    "job.completed",
+    "job.artifact_ready",
+    "job.waiting_input",
+    "job.failed"
+  ],
+  "fields": [
+    {
+      "name": "printer_preset",
+      "label": "Printer Profile",
+      "type": "select",
+      "options": [
+        "Bambu Lab H2D / H2C (325x320)",
+        "Bambu Lab X1C / P1S / P1P (256x256)",
+        "Bambu Lab A1 (256x256)",
+        "Bambu Lab A1 Mini (180x180)",
+        "Generic 220x220 Bed"
+      ],
+      "default": "Bambu Lab H2D / H2C (325x320)"
+    },
+    {
+      "name": "material",
+      "label": "Filament Material",
+      "type": "select",
+      "options": ["PETG", "PLA", "PLA+", "PETG-CF", "ASA", "ABS", "TPU"],
+      "default": "PETG"
+    },
+    {
+      "name": "quality_goal",
+      "label": "Quality / Strength Goal",
+      "type": "select",
+      "options": ["max_quality", "balanced", "structural", "fast_draft"],
+      "default": "max_quality"
+    },
+    {
+      "name": "visible_faces",
+      "label": "Visible / Cosmetic Faces (keep support-free)",
+      "type": "select",
+      "options": ["auto", "top", "front", "top_and_front", "outer_sides", "none_functional"],
+      "default": "auto"
+    },
+    {
+      "name": "nozzle_mm",
+      "label": "Nozzle Diameter (mm)",
+      "type": "select",
+      "options": ["0.4", "0.2", "0.6", "0.8"],
+      "default": "0.4"
+    },
+    {
+      "name": "use_agent",
+      "label": "Consult AI workflow advisor (opt-in)",
+      "type": "checkbox",
+      "default": false
+    },
+    {
+      "name": "simulate_print",
+      "label": "Simulate layer-by-layer printability & wobble",
+      "type": "checkbox",
+      "default": true
+    },
+    {
+      "name": "pause_on_warn",
+      "label": "Pause for human review on WARN (always pauses on FAIL)",
+      "type": "checkbox",
+      "default": false
+    },
+    {
+      "name": "install_notes",
+      "label": "Install & Visible Surface Notes",
+      "type": "textarea",
+      "placeholder": "Describe how the part mounts and which faces stay visible once installed (e.g. 'front bezel visible, rear hidden against wall')."
+    }
+  ]
+}

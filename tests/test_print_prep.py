@@ -1,0 +1,199 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Unit and HTTP contract tests for OrbitScan Print Prep, Orientation & Simulation."""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import sys
+import zipfile
+from pathlib import Path
+
+import pytest
+import trimesh
+from fastapi.testclient import TestClient
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+import agent_advisor  # noqa: E402
+import orientation_engine  # noqa: E402
+import print_simulator  # noqa: E402
+import server  # noqa: E402
+import slicer_advisor  # noqa: E402
+
+
+def _mesh_to_b64_stl(mesh: trimesh.Trimesh) -> str:
+    buf = io.BytesIO()
+    mesh.export(buf, file_type="stl")
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def test_tall_part_wobble_detection_and_stabilization() -> None:
+    # Very tall thin column standing upright (10x10x160 mm)
+    tall = trimesh.creation.box(extents=(10.0, 10.0, 160.0))
+    tall.apply_translation([0.0, 0.0, 80.0])
+    _, cands = orientation_engine.solve_orientations(
+        tall,
+        printer_preset="Bambu Lab H2D / H2C (325x320)",
+        visible_faces="none_functional",
+        quality_goal="structural",
+    )
+    # Optimal orientation lays it flat so height << base width
+    assert cands[0]["extents_mm"][2] <= 12.0
+    assert cands[0]["wobble_risk"] == "low"
+
+    # Upright orientation itself must be flagged high wobble risk and tuned with brim + tree_strong
+    upright = next(c for c in cands if c["label"] == "upright_+Z")
+    assert upright["wobble_risk"] == "high"
+    settings = slicer_advisor.recommend_slicer_settings(upright, material="PETG", quality_goal="structural")
+    assert settings["brim_mm"] >= 8
+    assert settings["support_type"] == "tree_strong"
+    assert settings["tall_part_accel_cap_mm_s2"] <= 2000
+
+
+def test_cosmetic_face_support_avoidance_on_l_bracket() -> None:
+    # L-shaped bezel with a visible flat top/front face
+    base = trimesh.creation.box(extents=(60.0, 40.0, 8.0))
+    lip = trimesh.creation.box(extents=(60.0, 8.0, 28.0))
+    lip.apply_translation([0.0, -16.0, 14.0])
+    part = trimesh.util.concatenate([base, lip])
+
+    vis_mode, cands = orientation_engine.solve_orientations(
+        part,
+        printer_preset="Bambu Lab H2D / H2C (325x320)",
+        visible_faces="auto",
+        install_notes="top bezel and front logo visible when installed",
+        quality_goal="max_quality",
+    )
+    assert vis_mode == "top_and_front"
+    best = cands[0]
+    assert best["cosmetic_support_pct"] <= 1.0
+
+
+def test_simulation_flags_oversized_and_tunes_thin_walls() -> None:
+    huge = trimesh.creation.box(extents=(400.0, 400.0, 20.0))
+    _, cands = orientation_engine.solve_orientations(huge, printer_preset="Bambu Lab A1 Mini (180x180)")
+    assert cands[0]["fits_bed"] is False
+    oriented = orientation_engine.apply_orientation(huge, cands[0])
+    settings = slicer_advisor.recommend_slicer_settings(cands[0], material="PLA")
+    sim = print_simulator.simulate_print_geometry(oriented, cands[0], settings)
+    assert sim["verdict"] == "FAIL"
+    assert any(c["id"] == "bed_fit" and c["status"] == "FAIL" for c in sim["checks"])
+
+    # Thin-wall tune increments walls
+    fake_sim = {"checks": [{"id": "thin_walls", "status": "WARN"}]}
+    _, tuned, actions = slicer_advisor.tune_settings_from_simulation(
+        {"walls": 3, "brim_mm": 0, "support_type": "none", "tall_part_accel_cap_mm_s2": 5000, "outer_wall_speed_mm_s": 90},
+        fake_sim,
+        cands,
+        0,
+    )
+    assert tuned["walls"] == 4
+    assert actions
+
+
+def test_ai_advisor_clamps_out_of_range_values() -> None:
+    clamped = agent_advisor.validate_and_clamp_advisor_json(
+        {
+            "visible_faces": "invalid_mode",
+            "candidate_index": 999,
+            "walls": 40,
+            "infill_pct": -5,
+            "brim_mm": 50,
+            "infill_pattern": "honeycomb_shell_injection",
+            "support_type": "tree_strong",
+            "layer_height_mm": "0.16",
+            "note": "keep supports hidden",
+        },
+        num_candidates=4,
+    )
+    assert "visible_faces" not in clamped
+    assert "candidate_index" not in clamped
+    assert clamped["walls"] == 6
+    assert clamped["infill_pct"] == 15
+    assert clamped["brim_mm"] == 10
+    assert "infill_pattern" not in clamped
+    assert clamped["support_type"] == "tree_strong"
+    assert clamped["layer_height_mm"] == "0.16"
+
+
+def test_extension_http_contract_3mf_metadata_pause_and_security(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(server, "JOBS_DIR", tmp_path)
+    client = TestClient(server.app)
+
+    mf = client.get("/manifest.json")
+    assert mf.status_code == 200
+    assert mf.json()["id"] == "print-prep"
+    assert mf.json()["supports_reply"] is True
+
+    st = client.get("/status")
+    assert st.status_code == 200 and st.json()["ok"] is True
+
+    # Normal part -> PASS + valid 3MF with embedded metadata + preview PNG
+    box = trimesh.creation.box(extents=(60.0, 40.0, 20.0))
+    r_ok = client.post(
+        "/run",
+        json={
+            "session_name": "Mount Cover",
+            "stl_filename": "mount_cover.stl",
+            "stl_base64": _mesh_to_b64_stl(box),
+            "fields": {
+                "printer_preset": "Bambu Lab H2D / H2C (325x320)",
+                "material": "PETG",
+                "quality_goal": "max_quality",
+                "simulate_print": True,
+            },
+        },
+    )
+    assert r_ok.status_code == 200, r_ok.text
+    d_ok = r_ok.json()
+    assert d_ok["status"] == "completed"
+    assert d_ok["outputs"]["readiness_verdict"] == "PASS"
+    assert d_ok["outputs"]["ready_to_print"] is True
+    job_id = d_ok["job_id"]
+
+    # Download oriented 3MF and verify embedded Metadata/orbitscan_print_prep.json
+    r_3mf = client.get(f"/jobs/{job_id}/artifacts/{d_ok['outputs']['oriented_3mf']}")
+    assert r_3mf.status_code == 200
+    assert r_3mf.headers["x-content-type-options"] == "nosniff"
+    with zipfile.ZipFile(io.BytesIO(r_3mf.content), "r") as zf:
+        assert "Metadata/orbitscan_print_prep.json" in zf.namelist()
+        meta = json.loads(zf.read("Metadata/orbitscan_print_prep.json"))
+        assert meta["readiness_verdict"] == "PASS"
+
+    # Preview PNG exists and is valid PNG header
+    r_png = client.get(f"/jobs/{job_id}/artifacts/orientation_preview.png")
+    assert r_png.status_code == 200 and r_png.content.startswith(b"\x89PNG")
+
+    # Path traversal & symlink rejected
+    assert client.get(f"/jobs/{job_id}/artifacts/..%2F..%2Fetc%2Fpasswd").status_code in (400, 404)
+    evil_target = tmp_path / "outside.txt"
+    evil_target.write_text("secret", encoding="utf-8")
+    (tmp_path / job_id / "evil.txt").symlink_to(evil_target)
+    assert client.get(f"/jobs/{job_id}/artifacts/evil.txt").status_code == 400
+
+    # Oversized part -> waiting_input gate -> reply "approve" -> completed
+    huge = trimesh.creation.box(extents=(500.0, 500.0, 500.0))
+    r_fail = client.post(
+        "/run",
+        json={
+            "session_name": "Too Big",
+            "stl_base64": _mesh_to_b64_stl(huge),
+            "fields": {"printer_preset": "Bambu Lab A1 Mini (180x180)", "simulate_print": True},
+        },
+    )
+    assert r_fail.status_code == 200
+    d_fail = r_fail.json()
+    assert d_fail["status"] == "waiting_input"
+    assert d_fail["needs_reply"] is True
+    assert d_fail["outputs"]["ready_to_print"] is False
+
+    r_rep = client.post(f"/jobs/{d_fail['job_id']}/reply", json={"decision": "approve"})
+    assert r_rep.status_code == 200
+    assert r_rep.json()["status"] == "completed"
+    assert r_rep.json()["outputs"]["ready_to_print"] is True

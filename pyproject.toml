@@ -1,0 +1,17 @@
+[project]
+name = "orbitscan-print-prep"
+version = "0.1.0"
+description = "Standalone & OrbitScan Studio extension for print orientation, cosmetic-face support avoidance, tall-part stability, slicer tuning, and offline print simulation."
+license = { text = "AGPL-3.0-or-later" }
+requires-python = ">=3.11"
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]
+ignore = ["E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

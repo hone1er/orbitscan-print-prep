@@ -1,0 +1,392 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Offline geometric layer-by-layer FDM print simulator + optional allowlisted slicer CLI dry-run."""
+
+from __future__ import annotations
+
+import math
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+import trimesh
+
+# Fixed allowlist of local slicer binaries (never accept arbitrary paths over HTTP)
+_SLICER_SPECS: Tuple[Dict[str, Any], ...] = (
+    {
+        "id": "bambu_studio",
+        "name": "Bambu Studio",
+        "mac_bins": (
+            "/Applications/BambuStudio.app/Contents/MacOS/BambuStudio",
+            "/Applications/Bambu Studio.app/Contents/MacOS/BambuStudio",
+        ),
+        "cli_names": ("bambu-studio", "BambuStudio"),
+    },
+    {
+        "id": "orca_slicer",
+        "name": "OrcaSlicer",
+        "mac_bins": ("/Applications/OrcaSlicer.app/Contents/MacOS/OrcaSlicer",),
+        "cli_names": ("orca-slicer", "OrcaSlicer"),
+    },
+    {
+        "id": "prusa_slicer",
+        "name": "PrusaSlicer",
+        "mac_bins": (
+            "/Applications/PrusaSlicer.app/Contents/MacOS/PrusaSlicer",
+            "/Applications/Original Prusa Drivers/PrusaSlicer.app/Contents/MacOS/PrusaSlicer",
+        ),
+        "cli_names": ("prusa-slicer", "PrusaSlicer"),
+    },
+)
+
+MATERIAL_DENSITY_G_CM3: Dict[str, float] = {
+    "PLA": 1.24,
+    "PLA+": 1.24,
+    "PETG": 1.27,
+    "PETG-CF": 1.29,
+    "ASA": 1.07,
+    "ABS": 1.04,
+    "TPU": 1.21,
+}
+
+
+def detect_allowlisted_slicers() -> List[Dict[str, Any]]:
+    found: List[Dict[str, Any]] = []
+    for spec in _SLICER_SPECS:
+        bin_path: Optional[str] = None
+        if sys.platform == "darwin":
+            for cand in spec["mac_bins"]:
+                if Path(cand).is_file():
+                    bin_path = cand
+                    break
+        if bin_path is None:
+            for name in spec["cli_names"]:
+                which = shutil.which(name)
+                if which:
+                    bin_path = which
+                    break
+        found.append({
+            "id": spec["id"],
+            "name": spec["name"],
+            "installed": bin_path is not None,
+            "path": bin_path,
+        })
+    return found
+
+
+def _polygon_area_and_centroid(pts: np.ndarray) -> Tuple[float, np.ndarray]:
+    if len(pts) < 3:
+        return 0.0, pts.mean(axis=0) if len(pts) else np.zeros(2, dtype=np.float64)
+    x = pts[:, 0]
+    y = pts[:, 1]
+    cross = x * np.roll(y, -1) - np.roll(x, -1) * y
+    signed_area = 0.5 * float(np.sum(cross))
+    if abs(signed_area) < 1e-6:
+        return 0.0, pts.mean(axis=0)
+    cx = float(np.sum((x + np.roll(x, -1)) * cross) / (6.0 * signed_area))
+    cy = float(np.sum((y + np.roll(y, -1)) * cross) / (6.0 * signed_area))
+    return abs(signed_area), np.array([cx, cy], dtype=np.float64)
+
+
+def _sample_slab_metrics(
+    mesh: trimesh.Trimesh,
+    z_levels: np.ndarray,
+) -> List[Dict[str, Any]]:
+    """Slice mesh into horizontal planes and measure cross-section area + centroid cheaply."""
+    layers: List[Dict[str, Any]] = []
+    verts = np.asarray(mesh.vertices, dtype=np.float64)
+    faces = np.asarray(mesh.faces, dtype=np.int64)
+    v_z = verts[:, 2]
+    f_z_min = v_z[faces].min(axis=1)
+    f_z_max = v_z[faces].max(axis=1)
+
+    for z in z_levels:
+        zf = float(z)
+        # Try exact planar section first on modest meshes; fallback to triangle-slab bounding estimate
+        area = 0.0
+        centroid = np.zeros(2, dtype=np.float64)
+        span_xy = np.zeros(2, dtype=np.float64)
+        active_mask = (f_z_min <= zf) & (f_z_max >= zf)
+        if np.any(active_mask):
+            active_verts = verts[faces[active_mask].reshape(-1)]
+            pts_xy = active_verts[:, :2]
+            span_xy = np.ptp(pts_xy, axis=0)
+            centroid = pts_xy.mean(axis=0)
+            if len(faces) <= 50_000:
+                try:
+                    sec = mesh.section(plane_origin=[0.0, 0.0, zf], plane_normal=[0.0, 0.0, 1.0])
+                    if sec is not None:
+                        p2d, _ = sec.to_2D()
+                        for poly in p2d.polygons_full:
+                            area += float(poly.area)
+                except Exception:
+                    area = 0.0
+            if area <= 1e-3:
+                # Fallback approximate cross-section area from active triangle XY hull/bbox
+                area = max(0.0, float(span_xy[0] * span_xy[1]) * 0.55)
+        layers.append({
+            "z_mm": round(zf, 2),
+            "area_mm2": round(area, 2),
+            "centroid_xy": [round(float(centroid[0]), 2), round(float(centroid[1]), 2)],
+            "span_xy_mm": [round(float(span_xy[0]), 2), round(float(span_xy[1]), 2)],
+        })
+    return layers
+
+
+def _estimate_min_thin_wall_mm(mesh: trimesh.Trimesh) -> Optional[float]:
+    """Quick inward ray check on a bounded face sample to detect walls narrower than 2 perimeters."""
+    if len(mesh.faces) == 0:
+        return None
+    sample_n = min(64, len(mesh.faces))
+    idx = np.linspace(0, len(mesh.faces) - 1, sample_n, dtype=int)
+    centers = mesh.triangles_center[idx]
+    normals = mesh.face_normals[idx]
+    # Offset slightly inward so ray exits opposite wall
+    origins = centers - normals * 0.05
+    directions = -normals
+    try:
+        locs, ray_idx, _ = mesh.ray.intersects_location(
+            ray_origins=origins,
+            ray_directions=directions,
+            multiple_hits=False,
+        )
+    except Exception:
+        return None
+    if len(locs) == 0:
+        return None
+    dists = np.linalg.norm(locs - origins[ray_idx], axis=1) + 0.05
+    valid = dists[(dists >= 0.15) & (dists <= 200.0)]
+    if len(valid) == 0:
+        return None
+    return round(float(np.percentile(valid, 10)), 2)
+
+
+def simulate_print_geometry(
+    oriented_mesh: trimesh.Trimesh,
+    orientation: Dict[str, Any],
+    settings: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Run an offline adaptive layer-by-layer FDM simulation and return `PASS | WARN | FAIL`."""
+    bounds = oriented_mesh.bounds
+    ext = bounds[1] - bounds[0]
+    height_z = max(float(ext[2]), 0.1)
+    layer_h = max(0.08, float(settings.get("layer_height_mm") or 0.20))
+    nozzle_mm = max(0.15, float(settings.get("nozzle_mm") or 0.40))
+    walls = int(settings.get("walls") or 4)
+    infill_pct = float(settings.get("infill_pct") or 20)
+    brim_mm = float(settings.get("brim_mm") or 0)
+    support_type = str(settings.get("support_type") or "none")
+    material = str(settings.get("material") or "PETG").upper()
+
+    layer_count_est = int(math.ceil(height_z / layer_h))
+    n_samples = min(64, max(8, layer_count_est))
+    z_levels = np.linspace(min(0.4, height_z * 0.05), max(height_z - 0.2, height_z * 0.95), n_samples)
+    slabs = _sample_slab_metrics(oriented_mesh, z_levels)
+
+    # First-layer effective support width (bed base width + brim on both sides)
+    min_base_w = float(orientation.get("min_base_width_mm") or 1.0)
+    eff_base_w = min_base_w + 2.0 * brim_mm
+    eff_h_to_b = height_z / max(eff_base_w, 1.0)
+
+    # Track cumulative CoM trajectory drift across layers vs effective base radius
+    cum_mass = 0.0
+    cum_xy = np.zeros(2, dtype=np.float64)
+    max_com_drift_mm = 0.0
+    max_overhang_jump_ratio = 1.0
+    base_xy = np.asarray(slabs[0]["centroid_xy"], dtype=np.float64) if slabs else np.zeros(2)
+    prev_area = slabs[0]["area_mm2"] if slabs else 0.0
+
+    for slab in slabs:
+        a = max(0.0, float(slab["area_mm2"]))
+        c = np.asarray(slab["centroid_xy"], dtype=np.float64)
+        if a > 0.0:
+            cum_xy = (cum_xy * cum_mass + c * a) / (cum_mass + a)
+            cum_mass += a
+            drift = float(np.linalg.norm(cum_xy - base_xy))
+            if drift > max_com_drift_mm:
+                max_com_drift_mm = drift
+        if prev_area > 5.0 and a > prev_area * 1.15:
+            ratio = a / prev_area
+            if ratio > max_overhang_jump_ratio:
+                max_overhang_jump_ratio = ratio
+        if a > 0.0:
+            prev_area = a
+
+    com_margin_with_brim = float(orientation.get("com_margin_mm") or 0.0) + brim_mm
+    com_inside_eff = com_margin_with_brim >= 0.0
+    tip_over_risk = (not com_inside_eff and height_z > 20.0) or (eff_h_to_b >= 5.5 and support_type != "tree_strong")
+
+    # Filament & time estimates
+    part_vol_cm3 = float(orientation.get("part_volume_cm3") or 1.0)
+    shell_frac = min(0.85, max(0.22, walls * nozzle_mm / max(min_base_w, 4.0) * 1.35))
+    part_solid_cm3 = part_vol_cm3 * (shell_frac + (1.0 - shell_frac) * (infill_pct / 100.0))
+    support_vol_cm3 = 0.0 if support_type == "none" else float(orientation.get("support_volume_cm3") or 0.0)
+    if support_type == "tree_strong":
+        support_vol_cm3 *= 1.18
+    elif support_type == "tree_slim":
+        support_vol_cm3 *= 0.80
+    elif support_type == "normal_snug":
+        support_vol_cm3 *= 0.92
+    density = MATERIAL_DENSITY_G_CM3.get(material, 1.24)
+    part_grams = part_solid_cm3 * density
+    support_grams = support_vol_cm3 * density
+    total_grams = part_grams + support_grams
+    waste_pct = (support_grams / max(total_grams, 1e-6)) * 100.0
+    vol_rate_mm3_s = max(4.0, (nozzle_mm * layer_h * float(settings.get("outer_wall_speed_mm_s") or 80.0)) * 0.72)
+    est_time_min = max(1.0, ((part_solid_cm3 + support_vol_cm3) * 1000.0) / vol_rate_mm3_s / 60.0)
+
+    thin_wall_mm = _estimate_min_thin_wall_mm(oriented_mesh)
+    min_recommended_wall_mm = round(nozzle_mm * 2.0, 2)
+
+    checks: List[Dict[str, Any]] = []
+    issues: List[str] = []
+
+    def _add_check(cid: str, label: str, status: str, detail: str) -> None:
+        checks.append({"id": cid, "label": label, "status": status, "detail": detail})
+        if status in ("WARN", "FAIL"):
+            issues.append(f"[{status}] {label}: {detail}")
+
+    # 1. Build plate fit
+    fits = bool(orientation.get("fits_bed", True))
+    _add_check(
+        "bed_fit",
+        "Build Plate Fit",
+        "PASS" if fits else "FAIL",
+        f"Part {orientation['extents_mm'][0]}×{orientation['extents_mm'][1]}×{orientation['extents_mm'][2]} mm fits bed."
+        if fits
+        else f"Part {orientation['extents_mm'][0]}×{orientation['extents_mm'][1]}×{orientation['extents_mm'][2]} mm exceeds printer build volume.",
+    )
+
+    # 2. Watertightness / manifold
+    wt = bool(oriented_mesh.is_watertight)
+    _add_check(
+        "manifold",
+        "Watertight Mesh",
+        "PASS" if wt else "WARN",
+        "Mesh is watertight." if wt else "Mesh is not strictly watertight; slicer repair recommended.",
+    )
+
+    # 3. Stability & wobble (factoring in brim + tree_strong support bracing)
+    if tip_over_risk:
+        stab_status = "FAIL"
+        stab_detail = f"High tip-over/wobble risk (effective H/B={eff_h_to_b:.2f}, CoM drift={max_com_drift_mm:.1f} mm, brim={brim_mm:.0f} mm)."
+    elif eff_h_to_b >= 3.0 or max_com_drift_mm > max(eff_base_w * 0.42, 8.0):
+        stab_status = "WARN"
+        stab_detail = f"Moderate wobble risk (effective H/B={eff_h_to_b:.2f}, CoM drift={max_com_drift_mm:.1f} mm); brim={brim_mm:.0f} mm + {settings.get('tall_part_accel_cap_mm_s2')} mm/s² accel cap."
+    else:
+        stab_status = "PASS"
+        stab_detail = f"Stable (effective H/B={eff_h_to_b:.2f}, CoM margin={com_margin_with_brim:.1f} mm w/ {brim_mm:.0f} mm brim)."
+    _add_check("stability_wobble", "Tall-Part Stability & Wobble", stab_status, stab_detail)
+
+    # 4. Support waste
+    if waste_pct > 45.0:
+        w_status = "FAIL"
+        w_detail = f"Excessive support waste ({waste_pct:.1f}% of filament, {support_grams:.1f} g)."
+    elif waste_pct > 28.0:
+        w_status = "WARN"
+        w_detail = f"Elevated support waste ({waste_pct:.1f}% of filament, {support_grams:.1f} g)."
+    else:
+        w_status = "PASS"
+        w_detail = f"Support filament share {waste_pct:.1f}% ({support_grams:.1f} g supports / {part_grams:.1f} g part)."
+    _add_check("support_waste", "Support Efficiency", w_status, w_detail)
+
+    # 5. Cosmetic surface exposure
+    cos_pct = float(orientation.get("cosmetic_support_pct") or 0.0)
+    if cos_pct > 20.0:
+        c_status = "FAIL"
+        c_detail = f"{cos_pct:.1f}% of visible cosmetic area touches supports."
+    elif cos_pct > 5.0:
+        c_status = "WARN"
+        c_detail = f"{cos_pct:.1f}% of visible cosmetic area touches supports; use fine tree interface."
+    else:
+        c_status = "PASS"
+        c_detail = f"Only {cos_pct:.1f}% of visible cosmetic faces face support contact."
+    _add_check("cosmetic_surfaces", "Cosmetic Surface Protection", c_status, c_detail)
+
+    # 6. Thin wall reliability
+    if thin_wall_mm is not None and thin_wall_mm < nozzle_mm * 1.1:
+        t_status = "WARN"
+        t_detail = f"Detected thin wall ~{thin_wall_mm:.2f} mm (< {min_recommended_wall_mm:.2f} mm recommended for {nozzle_mm:.2f} mm nozzle)."
+    else:
+        t_status = "PASS"
+        t_detail = (
+            f"Thin-wall check OK (min sampled ~{thin_wall_mm:.2f} mm)."
+            if thin_wall_mm is not None
+            else f"Thin-wall check skipped (using {walls} wall loops)."
+        )
+    _add_check("thin_walls", "Wall Thickness", t_status, t_detail)
+
+    # 7. Overhang jump / unanchored islands
+    islands = int(orientation.get("floating_islands") or 0)
+    if support_type == "none" and (float(orientation.get("overhang_45_pct") or 0.0) > 8.0 or islands > 0):
+        o_status = "FAIL"
+        o_detail = f"Unsupported overhangs ({orientation['overhang_45_pct']:.1f}%) / {islands} island(s) with supports disabled."
+    elif max_overhang_jump_ratio > 3.5 and support_type == "none":
+        o_status = "WARN"
+        o_detail = f"Sharp layer area expansion ({max_overhang_jump_ratio:.1f}×) detected with no supports."
+    else:
+        o_status = "PASS"
+        o_detail = f"Supports ({support_type}) cover {orientation['overhang_45_pct']:.1f}% overhang area and {islands} island(s)."
+    _add_check("overhang_support", "Overhang Support Coverage", o_status, o_detail)
+
+    statuses = [c["status"] for c in checks]
+    if "FAIL" in statuses:
+        verdict = "FAIL"
+    elif "WARN" in statuses:
+        verdict = "WARN"
+    else:
+        verdict = "PASS"
+
+    return {
+        "engine": "offline_geometric_layer_sim",
+        "verdict": verdict,
+        "layer_count_est": layer_count_est,
+        "sampled_layers": len(slabs),
+        "effective_height_to_base": round(eff_h_to_b, 2),
+        "max_com_drift_mm": round(max_com_drift_mm, 2),
+        "max_overhang_jump_ratio": round(max_overhang_jump_ratio, 2),
+        "min_wall_sampled_mm": thin_wall_mm,
+        "estimated_part_grams": round(part_grams, 1),
+        "estimated_support_grams": round(support_grams, 1),
+        "estimated_total_grams": round(total_grams, 1),
+        "support_waste_pct": round(waste_pct, 1),
+        "estimated_print_time_min": round(est_time_min, 1),
+        "checks": checks,
+        "issues": issues,
+        "layer_samples": slabs[:: max(1, len(slabs) // 16)],
+    }
+
+
+def simulate_with_local_slicer_cli(
+    model_path: Path,
+    work_dir: Path,
+) -> Dict[str, Any]:
+    """Optional dry-run verification using an allowlisted local slicer CLI (`shell=False`)."""
+    if os.environ.get("ORBITSCAN_SKIP_SLICER_LAUNCH") == "1" or "PYTEST_CURRENT_TEST" in os.environ:
+        return {"ran": False, "reason": "skipped_in_test_mode"}
+    installed = [s for s in detect_allowlisted_slicers() if s["installed"] and s["path"]]
+    if not installed:
+        return {"ran": False, "reason": "no_local_slicer_cli"}
+    slicer = installed[0]
+    out_3mf = work_dir / f"{model_path.stem}_dryrun.gcode.3mf"
+    cmd = [str(slicer["path"]), "--slice", "0", "--export-3mf", str(out_3mf), str(model_path)]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, shell=False, check=False)
+        if proc.returncode == 0 and out_3mf.is_file():
+            return {
+                "ran": True,
+                "slicer": slicer["name"],
+                "sliced_bytes": out_3mf.stat().st_size,
+                "ok": True,
+            }
+        return {
+            "ran": True,
+            "slicer": slicer["name"],
+            "ok": False,
+            "reason": (proc.stderr or proc.stdout or f"exit {proc.returncode}")[:240],
+        }
+    except Exception as exc:
+        return {"ran": True, "slicer": slicer["name"], "ok": False, "reason": str(exc)[:240]}
