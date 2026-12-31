@@ -1,13 +1,14 @@
 {
   "id": "print-prep",
   "name": "Print Prep, Orientation & Simulation",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "category": "slicer",
-  "description": "Orients parts to hide supports off visible faces, prevents tall-part wobble, tunes walls/infill/supports/brim, optionally consults the workflow AI advisor, and simulates layer-by-layer printability before handing off to Bambu Studio / Auto-Print.",
+  "description": "Orients parts to hide supports off visible faces, stabilizes tall parts against wobble, tunes walls/infill/supports/brim, inherits your OrbitScan Studio AI agent or uses a custom override, and simulates layer-by-layer printability before handing off to Bambu Studio / Auto-Print.",
   "icon": "🧭",
   "url": "http://127.0.0.1:8565",
   "standalone_url": "http://127.0.0.1:8565",
   "supports_reply": true,
+  "capabilities": ["uses_ai_agent", "runs_local_slicer", "modifies_files"],
   "inputs": [
     {
       "name": "stl_base64",
@@ -109,10 +110,41 @@
       "default": "0.4"
     },
     {
-      "name": "use_agent",
-      "label": "Consult AI workflow advisor (opt-in)",
-      "type": "checkbox",
-      "default": false
+      "name": "agent_mode",
+      "label": "AI Advisor Mode",
+      "type": "select",
+      "options": [
+        {"value": "inherit_studio", "label": "Inherit Studio Agent (Recommended)"},
+        {"value": "deterministic_only", "label": "Deterministic Physics Only (No AI)"},
+        {"value": "custom_override", "label": "Custom Provider / Model Override"}
+      ],
+      "default": "inherit_studio"
+    },
+    {
+      "name": "ai_provider",
+      "label": "AI Provider Override (Custom mode)",
+      "type": "select",
+      "options": [
+        {"value": "", "label": "Same as Studio"},
+        {"value": "t3_code", "label": "T3 Code Harness"},
+        {"value": "claude_code", "label": "Claude Code CLI"},
+        {"value": "opencode", "label": "OpenCode CLI"},
+        {"value": "google_gemini", "label": "Google Gemini (Cloud)"},
+        {"value": "anthropic", "label": "Anthropic Claude (Cloud)"},
+        {"value": "openai", "label": "OpenAI (Cloud)"},
+        {"value": "openrouter", "label": "OpenRouter (Cloud)"},
+        {"value": "ollama", "label": "Ollama (Local)"},
+        {"value": "lmstudio", "label": "LM Studio (Local)"},
+        {"value": "llamacpp_vllm", "label": "llama.cpp / vLLM (Local)"}
+      ],
+      "default": ""
+    },
+    {
+      "name": "ai_model",
+      "label": "AI Model Override (Custom mode)",
+      "type": "text",
+      "placeholder": "Optional model ID (e.g. gemini-2.5-flash, qwen2.5-coder:14b)",
+      "default": ""
     },
     {
       "name": "simulate_print",

@@ -40,7 +40,7 @@ MAX_MODEL_BYTES = 120 * 1024 * 1024
 MESH_EXTS = (".stl", ".3mf", ".obj")
 _SAFE_JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
-app = FastAPI(title="OrbitScan Print Prep, Orientation & Simulation", version="0.1.0")
+app = FastAPI(title="OrbitScan Print Prep, Orientation & Simulation", version="0.2.0")
 _JOBS: Dict[str, Dict[str, Any]] = {}
 
 
@@ -109,6 +109,7 @@ async def _run_optimization_pipeline(
     stem: str,
     jdir: Path,
     fields: Dict[str, Any],
+    studio_advisor: Optional[Dict[str, Any]] = None,
     override_note: str = "",
 ) -> Dict[str, Any]:
     printer_preset = str(fields.get("printer_preset") or "Bambu Lab H2D / H2C (325x320)")
@@ -116,7 +117,14 @@ async def _run_optimization_pipeline(
     quality_goal = str(fields.get("quality_goal") or "max_quality").lower()
     visible_faces = str(fields.get("visible_faces") or "auto").lower()
     nozzle_mm = float(fields.get("nozzle_mm") or 0.4)
-    use_agent = bool(fields.get("use_agent", False))
+    raw_agent_mode = str(fields.get("agent_mode") or "").strip().lower()
+    if not raw_agent_mode:
+        if "use_agent" in fields:
+            raw_agent_mode = "inherit_studio" if bool(fields.get("use_agent")) else "deterministic_only"
+        elif isinstance(studio_advisor, dict) and studio_advisor.get("endpoint"):
+            raw_agent_mode = "inherit_studio"
+        else:
+            raw_agent_mode = "deterministic_only"
     do_simulate = bool(fields.get("simulate_print", True))
     pause_on_warn = bool(fields.get("pause_on_warn", False))
     install_notes = "\n".join(
@@ -142,13 +150,15 @@ async def _run_optimization_pipeline(
         notes=install_notes,
     )
 
-    agent_info: Dict[str, Any] = {"used": False, "reason": "use_agent is false", "overrides": {}}
-    if use_agent:
+    agent_info: Dict[str, Any] = {"used": False, "via": "none", "reason": "deterministic_only mode", "overrides": {}}
+    if raw_agent_mode in ("inherit_studio", "custom_override"):
         agent_info = await consult_workflow_agent(
             candidates=candidates,
             current_settings=settings,
             install_notes=install_notes,
             material=material,
+            agent_mode=raw_agent_mode,
+            studio_advisor=studio_advisor,
         )
         ov = agent_info.get("overrides") or {}
         if "visible_faces" in ov and ov["visible_faces"] != eff_vis:
@@ -311,7 +321,7 @@ code{{background:#1e293b;padding:2px 6px;border-radius:4px;}}.card{{background:#
 <h1>🧭 OrbitScan Print Prep, Orientation &amp; Simulation</h1>
 <p>Multi-objective FDM orientation, cosmetic-face support avoidance, tall-part wobble prevention, slicer parameter tuning, and offline layer simulation.</p>
 <div class="card"><h3>Allowlisted Local Slicers</h3><ul>{slicer_rows}</ul></div>
-<div class="card"><h3>Opt-In AI Advisor</h3><p>Enabled: <strong>{html.escape(str(adv['enabled']))}</strong></p></div>
+<div class="card"><h3>AI Workflow Advisor</h3><p>When run from OrbitScan Studio, <code>agent_mode=inherit_studio</code> uses Studio's active agent via a short-lived loopback proxy token (zero API keys exposed). Standalone env fallback enabled: <strong>{html.escape(str(adv['enabled']))}</strong>.</p></div>
 <div class="card"><h3>Connect to OrbitScan Studio</h3>
 <p>Add <code>http://127.0.0.1:{int(os.environ.get('PORT', '8565'))}</code> in OrbitScan Studio's <strong>Extension Store</strong>.</p></div>
 </body></html>"""
@@ -395,7 +405,14 @@ async def run_job(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
         raise HTTPException(status_code=400, detail=f"Could not parse 3D mesh: {exc}") from exc
 
     stem = re.sub(r"[^A-Za-z0-9_-]+", "_", source_mesh_path.stem.replace("input_", "")).strip("_") or "part"
-    res = await _run_optimization_pipeline(mesh, stem=stem, jdir=jdir, fields=fields)
+    studio_advisor = payload.get("studio_advisor") if isinstance(payload.get("studio_advisor"), dict) else None
+    res = await _run_optimization_pipeline(
+        mesh,
+        stem=stem,
+        jdir=jdir,
+        fields=fields,
+        studio_advisor=studio_advisor,
+    )
 
     job = {
         "job_id": job_id,

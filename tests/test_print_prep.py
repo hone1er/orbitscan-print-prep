@@ -197,3 +197,113 @@ def test_extension_http_contract_3mf_metadata_pause_and_security(
     assert r_rep.status_code == 200
     assert r_rep.json()["status"] == "completed"
     assert r_rep.json()["outputs"]["ready_to_print"] is True
+
+
+def test_studio_advisor_proxy_ssrf_and_clamping(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    import httpx
+
+    # Reject non-loopback or wrong-path endpoints strictly
+    with pytest.raises(ValueError):
+        agent_advisor._validate_studio_advisor_endpoint(
+            "https://evil.example.com/api/extensions/internal/agent-advise"
+        )
+    with pytest.raises(ValueError):
+        agent_advisor._validate_studio_advisor_endpoint(
+            "http://127.0.0.1:8443/api/other"
+        )
+    assert agent_advisor._validate_studio_advisor_endpoint(
+        "https://127.0.0.1:8443/api/extensions/internal/agent-advise"
+    )
+
+    box = trimesh.creation.box(extents=(40.0, 30.0, 15.0))
+    _, cands = orientation_engine.solve_orientations(box)
+    settings = slicer_advisor.recommend_slicer_settings(cands[0], material="PETG")
+
+    # deterministic_only skips proxy completely
+    det = asyncio.run(
+        agent_advisor.consult_workflow_agent(
+            candidates=cands,
+            current_settings=settings,
+            agent_mode="deterministic_only",
+            studio_advisor={
+                "endpoint": "http://127.0.0.1:8443/api/extensions/internal/agent-advise",
+                "token": "tok_123",
+            },
+        )
+    )
+    assert det["used"] is False
+    assert det["via"] == "none"
+
+    captured: dict = {}
+
+    class _FakeAsyncClient:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            captured["url"] = url
+            captured["headers"] = headers or {}
+            captured["json"] = json or {}
+            return httpx.Response(
+                200,
+                request=httpx.Request("POST", url),
+                json={
+                    "ok": True,
+                    "used": True,
+                    "provider": "google_gemini",
+                    "model": "gemini-2.5-flash",
+                    "text": '{"walls": 99, "brim_mm": 5, "support_type": "tree_slim", "note": "protect front"}',
+                },
+            )
+
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeAsyncClient)
+    prox = asyncio.run(
+        agent_advisor.consult_workflow_agent(
+            candidates=cands,
+            current_settings=settings,
+            agent_mode="inherit_studio",
+            studio_advisor={
+                "endpoint": "http://127.0.0.1:8443/api/extensions/internal/agent-advise",
+                "token": "tok_secret_xyz",
+            },
+        )
+    )
+    assert captured["headers"].get("X-OrbitScan-Advisor-Token") == "tok_secret_xyz"
+    assert prox["used"] is True
+    assert prox["via"] == "studio_proxy"
+    assert prox["provider"] == "google_gemini"
+    assert prox["overrides"]["walls"] == 6  # clamped from 99
+    assert prox["overrides"]["brim_mm"] == 5
+    assert prox["overrides"]["support_type"] == "tree_slim"
+
+
+def test_legacy_use_agent_flag_still_accepted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(server, "JOBS_DIR", tmp_path)
+    called: list[str] = []
+
+    async def _fake_consult(**kwargs):
+        called.append(str(kwargs.get("agent_mode")))
+        return {"used": False, "via": "studio_proxy", "reason": "stub", "overrides": {}}
+
+    monkeypatch.setattr(server, "consult_workflow_agent", _fake_consult)
+    client = TestClient(server.app)
+    box = trimesh.creation.box(extents=(30.0, 20.0, 10.0))
+    resp = client.post(
+        "/run",
+        json={
+            "stl_base64": _mesh_to_b64_stl(box),
+            "fields": {"use_agent": True, "simulate_print": False},
+        },
+    )
+    assert resp.status_code == 200
+    assert called == ["inherit_studio"]

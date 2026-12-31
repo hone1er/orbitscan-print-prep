@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import urllib.parse
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -21,6 +22,30 @@ from orientation_engine import VISIBLE_FACE_MODES
 from slicer_advisor import VALID_INFILL_PATTERNS, VALID_LAYER_HEIGHTS, VALID_SUPPORT_TYPES
 
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+ADVISOR_TOKEN_HEADER = "X-OrbitScan-Advisor-Token"
+STUDIO_ADVISOR_PATH = "/api/extensions/internal/agent-advise"
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _validate_studio_advisor_endpoint(raw_url: str) -> str:
+    """Strictly allow loopback http(s) URLs pointing at Studio's advisor proxy path."""
+    url = str(raw_url or "").strip()
+    if not url or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in url):
+        raise ValueError("Invalid Studio advisor endpoint.")
+    parsed = urllib.parse.urlparse(url)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError("Studio advisor endpoint must use http:// or https://.")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError("Studio advisor endpoint must not contain userinfo.")
+    if parsed.query or parsed.fragment:
+        raise ValueError("Studio advisor endpoint must not contain query parameters or fragments.")
+    if parsed.path != STUDIO_ADVISOR_PATH:
+        raise ValueError(f"Studio advisor endpoint path must be exactly {STUDIO_ADVISOR_PATH}.")
+    host = (parsed.hostname or "").strip().lower()
+    if host not in _LOOPBACK_HOSTS:
+        raise ValueError("Studio advisor endpoint must target a loopback host (127.0.0.1, localhost, ::1).")
+    return url
 
 
 def _load_studio_provider_hint() -> Tuple[Optional[str], Optional[str]]:
@@ -111,13 +136,16 @@ async def consult_workflow_agent(
     current_settings: Dict[str, Any],
     install_notes: str = "",
     material: str = "PETG",
+    agent_mode: str = "inherit_studio",
+    studio_advisor: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Optionally ask a configured AI model to refine candidate orientation and slicer parameters."""
-    st = advisor_status()
-    if not st["enabled"]:
+    """Optionally ask Studio's advisor proxy or a standalone env-configured model to refine print prep."""
+    mode = str(agent_mode or "inherit_studio").strip().lower()
+    if mode == "deterministic_only":
         return {
             "used": False,
-            "reason": "AI advisor disabled (set ORBITSCAN_PRINT_PREP_ALLOW_AGENT=1 or configure a provider key); using deterministic physics advisor.",
+            "via": "none",
+            "reason": "Deterministic physics mode selected.",
             "overrides": {},
         }
 
@@ -145,6 +173,75 @@ async def consult_workflow_agent(
         f"Baseline settings: {json.dumps({k: current_settings.get(k) for k in ('walls', 'infill_pct', 'infill_pattern', 'support_type', 'brim_mm', 'layer_height_mm')})}\n"
         f"Top orientations: {json.dumps(top_summary)}"
     )
+
+    # Prefer OrbitScan Studio's loopback AI Advisor Proxy when provided (zero API keys sent to extension)
+    if isinstance(studio_advisor, dict) and studio_advisor.get("endpoint") and studio_advisor.get("token"):
+        try:
+            endpoint = _validate_studio_advisor_endpoint(str(studio_advisor["endpoint"]))
+        except ValueError as exc:
+            return {
+                "used": False,
+                "via": "studio_proxy",
+                "reason": f"Rejected unsafe Studio advisor endpoint: {exc}",
+                "overrides": {},
+            }
+        token = str(studio_advisor["token"]).strip()
+        is_https = endpoint.lower().startswith("https://")
+        try:
+            # Self-signed local dev certs are permitted strictly on verified loopback hosts only.
+            async with httpx.AsyncClient(
+                timeout=50.0,
+                follow_redirects=False,
+                verify=False if is_https else True,
+            ) as client:
+                resp = await client.post(
+                    endpoint,
+                    headers={ADVISOR_TOKEN_HEADER: token, "Content-Type": "application/json"},
+                    json={
+                        "system_prompt": "You are an FDM print-prep engineer. Return ONLY a strict JSON object.",
+                        "prompt": prompt,
+                    },
+                )
+                resp.raise_for_status()
+                body = resp.json()
+        except Exception as exc:
+            return {
+                "used": False,
+                "via": "studio_proxy",
+                "reason": f"Studio AI advisor proxy unavailable ({type(exc).__name__}); kept deterministic plan.",
+                "overrides": {},
+            }
+        if not isinstance(body, dict) or not body.get("used"):
+            return {
+                "used": False,
+                "via": "studio_proxy",
+                "provider": str(body.get("provider") or "") if isinstance(body, dict) else "",
+                "model": str(body.get("model") or "") if isinstance(body, dict) else "",
+                "reason": str(body.get("reason") or "Studio advisor declined or returned empty.") if isinstance(body, dict) else "Invalid proxy reply.",
+                "overrides": {},
+            }
+        overrides = validate_and_clamp_advisor_json(
+            _extract_json_object(str(body.get("text") or "")),
+            num_candidates=len(candidates),
+        )
+        return {
+            "used": bool(overrides),
+            "via": "studio_proxy",
+            "provider": str(body.get("provider") or "studio"),
+            "model": str(body.get("model") or ""),
+            "overrides": overrides,
+            "reason": "" if overrides else "Studio advisor response did not include valid overrides.",
+        }
+
+    # Standalone fallback (env-var opt-in only)
+    st = advisor_status()
+    if not st["enabled"]:
+        return {
+            "used": False,
+            "via": "standalone_env",
+            "reason": "No Studio advisor token and standalone AI advisor disabled (set ORBITSCAN_PRINT_PREP_ALLOW_AGENT=1 or configure a provider key); using deterministic physics advisor.",
+            "overrides": {},
+        }
 
     try:
         async with httpx.AsyncClient(timeout=20.0, follow_redirects=False) as client:
