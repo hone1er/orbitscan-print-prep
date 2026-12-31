@@ -13,14 +13,18 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+import numpy as np
 import trimesh
 from fastapi import Body, FastAPI, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse
 
 from agent_advisor import advisor_status, consult_workflow_agent
+from bambu_3mf_exporter import export_configured_3mf
 from orientation_engine import (
+    _compute_visible_face_mask,
     apply_orientation,
-    export_oriented_3mf,
+    evaluate_custom_euler_orientation,
+    parse_bed_dims,
     solve_orientations,
 )
 from preview_renderer import render_orientation_preview
@@ -97,7 +101,8 @@ def _build_summary_text(
         ),
     ]
     if agent_info.get("used"):
-        lines.append(f"AI Advisor: applied refinements via {agent_info.get('provider')}.")
+        sk = f" w/ {agent_info['skill_used']}" if agent_info.get("skill_used") else ""
+        lines.append(f"AI Advisor: applied refinements via {agent_info.get('provider')}{sk}.")
     for issue in sim_report.get("issues", [])[:4]:
         lines.append(issue)
     return "\n".join(lines)
@@ -110,13 +115,18 @@ async def _run_optimization_pipeline(
     jdir: Path,
     fields: Dict[str, Any],
     studio_advisor: Optional[Dict[str, Any]] = None,
+    source_mesh_path: Optional[Path] = None,
+    reference_photos: Optional[List[Dict[str, Any]]] = None,
+    part_filament: Optional[Dict[str, Any]] = None,
     override_note: str = "",
 ) -> Dict[str, Any]:
     printer_preset = str(fields.get("printer_preset") or "Bambu Lab H2D / H2C (325x320)")
-    material = str(fields.get("material") or "PETG").upper()
+    pf = dict(part_filament) if isinstance(part_filament, dict) else {}
+    material = str(pf.get("material") or fields.get("material") or "PETG").upper()
+    pf["material"] = material
     quality_goal = str(fields.get("quality_goal") or "max_quality").lower()
     visible_faces = str(fields.get("visible_faces") or "auto").lower()
-    nozzle_mm = float(fields.get("nozzle_mm") or 0.4)
+    nozzle_req = fields.get("nozzle_mm") if fields.get("nozzle_mm") not in (None, "") else "0.4"
     raw_agent_mode = str(fields.get("agent_mode") or "").strip().lower()
     if not raw_agent_mode:
         if "use_agent" in fields:
@@ -146,12 +156,28 @@ async def _run_optimization_pipeline(
         candidates[chosen_idx],
         material=material,
         quality_goal=quality_goal,
-        nozzle_mm=nozzle_mm,
+        nozzle_mm=nozzle_req,
         notes=install_notes,
+        part_filament=pf,
     )
 
-    agent_info: Dict[str, Any] = {"used": False, "via": "none", "reason": "deterministic_only mode", "overrides": {}}
+    preview_name = "orientation_preview.png"
+    preview_path = _safe_within(jdir, jdir / preview_name)
+    agent_info: Dict[str, Any] = {
+        "used": False,
+        "via": "none",
+        "skill_used": None,
+        "files_provided": [],
+        "reason": "deterministic_only mode",
+        "overrides": {},
+    }
     if raw_agent_mode in ("inherit_studio", "custom_override"):
+        base_oriented = apply_orientation(mesh, candidates[chosen_idx])
+        pre_sim = simulate_print_geometry(base_oriented, candidates[chosen_idx], settings)
+        try:
+            render_orientation_preview(base_oriented, candidates[chosen_idx], settings, pre_sim, preview_path)
+        except Exception:
+            pass
         agent_info = await consult_workflow_agent(
             candidates=candidates,
             current_settings=settings,
@@ -159,6 +185,11 @@ async def _run_optimization_pipeline(
             material=material,
             agent_mode=raw_agent_mode,
             studio_advisor=studio_advisor,
+            source_mesh_path=source_mesh_path,
+            preview_image_path=preview_path if preview_path.is_file() else None,
+            reference_photos=reference_photos,
+            part_filament=pf,
+            pre_simulation=pre_sim,
         )
         ov = agent_info.get("overrides") or {}
         if "visible_faces" in ov and ov["visible_faces"] != eff_vis:
@@ -169,16 +200,52 @@ async def _run_optimization_pipeline(
                 install_notes=install_notes,
                 quality_goal=quality_goal,
             )
-        if "candidate_index" in ov and ov["candidate_index"] < len(candidates):
+        if "rotation_deg" in ov:
+            bed_dims = parse_bed_dims(printer_preset)
+            vis_mask = _compute_visible_face_mask(np.asarray(mesh.face_normals, dtype=np.float64), eff_vis)
+            custom_cand = evaluate_custom_euler_orientation(
+                mesh,
+                ov["rotation_deg"],
+                bed_dims_mm=bed_dims,
+                visible_mask=vis_mask,
+                quality_goal=quality_goal,
+            )
+            candidates.append(custom_cand)
+            chosen_idx = len(candidates) - 1
+            settings = recommend_slicer_settings(
+                candidates[chosen_idx],
+                material=material,
+                quality_goal=quality_goal,
+                nozzle_mm=ov.get("nozzle_mm", nozzle_req),
+                notes=install_notes,
+                part_filament=pf,
+            )
+        elif "candidate_index" in ov and ov["candidate_index"] < len(candidates):
             chosen_idx = int(ov["candidate_index"])
             settings = recommend_slicer_settings(
                 candidates[chosen_idx],
                 material=material,
                 quality_goal=quality_goal,
-                nozzle_mm=nozzle_mm,
+                nozzle_mm=ov.get("nozzle_mm", nozzle_req),
                 notes=install_notes,
+                part_filament=pf,
             )
-        for k in ("walls", "infill_pct", "infill_pattern", "support_type", "brim_mm", "layer_height_mm"):
+        for k in (
+            "nozzle_mm",
+            "walls",
+            "infill_pct",
+            "infill_pattern",
+            "support_type",
+            "support_threshold_deg",
+            "support_on_build_plate_only",
+            "support_top_z_mm",
+            "support_interface_layers",
+            "brim_mm",
+            "layer_height_mm",
+            "outer_wall_speed_mm_s",
+            "tall_part_accel_cap_mm_s2",
+            "elephant_foot_comp_mm",
+        ):
             if k in ov:
                 settings[k] = ov[k]
 
@@ -236,9 +303,17 @@ async def _run_optimization_pipeline(
     }
 
     threemf_path = _safe_within(jdir, jdir / threemf_name)
-    export_oriented_3mf(oriented_mesh, threemf_path, plan)
+    export_meta = export_configured_3mf(
+        oriented_mesh,
+        stl_path,
+        threemf_path,
+        settings=settings,
+        plan=plan,
+        printer_preset=printer_preset,
+        part_filament=pf,
+    )
+    plan["configured_3mf"] = export_meta
 
-    preview_path = _safe_within(jdir, jdir / preview_name)
     render_orientation_preview(oriented_mesh, chosen, settings, sim_report, preview_path)
 
     plan_path = _safe_within(jdir, jdir / plan_name)
@@ -274,12 +349,18 @@ async def _run_optimization_pipeline(
         "simulation_report": sim_name,
         "orientation_preview": preview_name,
         "material": str(settings["material"]),
+        "filament_name": str(settings.get("filament_name") or pf.get("filament_name") or ""),
+        "filament_id": str(settings.get("filament_id") or pf.get("filament_id") or ""),
+        "filament_slot": str(settings.get("filament_slot") or pf.get("filament_slot") or ""),
+        "nozzle_mm": str(settings["nozzle_mm"]),
         "layer_height_mm": str(settings["layer_height_mm"]),
         "walls": str(settings["walls"]),
         "infill_pct": str(settings["infill_pct"]),
         "infill_pattern": str(settings["infill_pattern"]),
         "support_type": str(settings["support_type"]),
         "brim_mm": str(settings["brim_mm"]),
+        "configured_3mf_engine": str(export_meta.get("engine") or "embedded_project_settings"),
+        "skill_used": str(agent_info.get("skill_used") or ""),
         "readiness_verdict": verdict,
         "ready_to_print": not should_pause,
         "cosmetic_support_pct": float(chosen["cosmetic_support_pct"]),
@@ -406,12 +487,22 @@ async def run_job(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
 
     stem = re.sub(r"[^A-Za-z0-9_-]+", "_", source_mesh_path.stem.replace("input_", "")).strip("_") or "part"
     studio_advisor = payload.get("studio_advisor") if isinstance(payload.get("studio_advisor"), dict) else None
+    reference_photos = payload.get("reference_photos") if isinstance(payload.get("reference_photos"), list) else None
+    part_filament: Dict[str, Any] = dict(payload.get("part_filament")) if isinstance(payload.get("part_filament"), dict) else {}
+    if not part_filament.get("material"):
+        part_filament["material"] = str(payload.get("material") or fields.get("material") or "PETG")
+    if not part_filament.get("filament_slot") and (payload.get("filament_slot") or fields.get("filament_slot")):
+        part_filament["filament_slot"] = str(payload.get("filament_slot") or fields.get("filament_slot") or "")
+
     res = await _run_optimization_pipeline(
         mesh,
         stem=stem,
         jdir=jdir,
         fields=fields,
         studio_advisor=studio_advisor,
+        source_mesh_path=source_mesh_path,
+        reference_photos=reference_photos,
+        part_filament=part_filament,
     )
 
     job = {
@@ -432,6 +523,8 @@ async def run_job(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
         "_source_mesh": source_mesh_path.name,
         "_stem": stem,
         "_fields": dict(fields),
+        "_part_filament": part_filament,
+        "_reference_photos": reference_photos,
     }
     _JOBS[job_id] = job
     return {
@@ -493,6 +586,9 @@ async def reply_job(job_id: str, payload: Dict[str, Any] = Body(...)) -> Dict[st
         stem=str(job.get("_stem") or "part"),
         jdir=jdir,
         fields=dict(job.get("_fields") or {}),
+        source_mesh_path=src_path,
+        reference_photos=job.get("_reference_photos"),
+        part_filament=job.get("_part_filament"),
         override_note=msg,
     )
     job.update({

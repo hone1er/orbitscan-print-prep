@@ -48,6 +48,12 @@
     {"name": "simulation_report", "type": "string", "description": "Layer-by-layer simulation report JSON filename"},
     {"name": "orientation_preview", "type": "string", "description": "4-panel orientation preview PNG filename"},
     {"name": "material", "type": "string", "description": "Selected filament material"},
+    {"name": "filament_name", "type": "string", "description": "Exact inherited synced filament name when available"},
+    {"name": "filament_id", "type": "string", "description": "Bambu filament profile ID (tray_info_idx) embedded in the .3mf"},
+    {"name": "filament_slot", "type": "string", "description": "Canonical printer filament slot key"},
+    {"name": "nozzle_mm", "type": "string", "description": "Chosen nozzle diameter (mm)"},
+    {"name": "configured_3mf_engine", "type": "string", "description": "bambu_studio_cli or embedded_project_settings"},
+    {"name": "skill_used", "type": "string", "description": "Print-prep skill provided to the AI agent"},
     {"name": "layer_height_mm", "type": "string", "description": "Recommended layer height (mm)"},
     {"name": "walls", "type": "string", "description": "Recommended wall loop count"},
     {"name": "infill_pct", "type": "string", "description": "Recommended infill percentage"},
@@ -106,7 +112,7 @@
       "name": "nozzle_mm",
       "label": "Nozzle Diameter (mm)",
       "type": "select",
-      "options": ["0.4", "0.2", "0.6", "0.8"],
+      "options": ["auto", "0.4", "0.2", "0.6", "0.8"],
       "default": "0.4"
     },
     {

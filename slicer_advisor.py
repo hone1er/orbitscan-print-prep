@@ -8,6 +8,36 @@ from typing import Any, Dict, List, Tuple
 VALID_INFILL_PATTERNS = ("gyroid", "cubic", "adaptive_cubic", "rectilinear")
 VALID_SUPPORT_TYPES = ("none", "tree_slim", "tree_auto", "tree_strong", "normal_snug")
 VALID_LAYER_HEIGHTS = ("0.12", "0.16", "0.20", "0.24", "0.28")
+VALID_NOZZLES = (0.2, 0.4, 0.6, 0.8)
+
+
+def select_optimal_nozzle(
+    orientation: Dict[str, Any],
+    *,
+    requested_nozzle: Any = 0.4,
+    quality_goal: str = "max_quality",
+    notes: str = "",
+) -> float:
+    """Resolve requested nozzle diameter or auto-select for cost × quality × repeatability."""
+    raw = str(requested_nozzle or "0.4").strip().lower()
+    if raw == "auto":
+        extents = [float(x) for x in (orientation.get("extents_mm") or [50.0, 50.0, 20.0])]
+        max_dim = max(extents)
+        low_notes = str(notes or "").lower()
+        if any(k in low_notes for k in ("micro", "miniature", "fine text", "tiny gear", "0.2mm", "0.2 mm")):
+            return 0.2
+        if (
+            max_dim > 120.0
+            and str(quality_goal or "").lower() in ("structural", "fast_draft")
+            and not any(k in low_notes for k in ("fine", "logo", "text", "snap", "thin", "emboss"))
+        ):
+            return 0.6
+        return 0.4
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return 0.4
+    return min(VALID_NOZZLES, key=lambda n: abs(n - val))
 
 MATERIAL_DEFAULTS: Dict[str, Dict[str, Any]] = {
     "PLA": {"support_top_z_mm": 0.20, "interface_layers": 3, "outer_wall_speed": 120, "bed_temp_c": 60, "nozzle_temp_c": 220},
@@ -25,14 +55,16 @@ def recommend_slicer_settings(
     *,
     material: str = "PETG",
     quality_goal: str = "max_quality",
-    nozzle_mm: float = 0.4,
+    nozzle_mm: Any = 0.4,
     notes: str = "",
+    part_filament: Dict[str, Any] | None = None,
 ) -> Dict[str, Any]:
     """Compute reliable, waste-conscious FDM slicer settings from orientation geometry."""
-    mat = str(material or "PETG").upper().strip()
+    pf = part_filament if isinstance(part_filament, dict) else {}
+    mat = str(pf.get("material") or material or "PETG").upper().strip()
     mat_info = MATERIAL_DEFAULTS.get(mat, MATERIAL_DEFAULTS["PETG"])
     goal = str(quality_goal or "max_quality").lower().strip()
-    nozzle = float(nozzle_mm or 0.4)
+    nozzle = select_optimal_nozzle(orientation, requested_nozzle=nozzle_mm, quality_goal=goal, notes=notes)
     height_z = float(orientation["extents_mm"][2])
     h_to_b = float(orientation["height_to_base_ratio"])
     wobble_risk = str(orientation["wobble_risk"])
@@ -125,8 +157,20 @@ def recommend_slicer_settings(
     else:
         accel_cap = 5000
 
+    bed_temp_c = int(mat_info["bed_temp_c"])
+    if isinstance(pf.get("bed_temp"), (int, float)) and 20 <= float(pf["bed_temp"]) <= 130:
+        bed_temp_c = int(round(float(pf["bed_temp"])))
+    nozzle_temp_c = int(mat_info["nozzle_temp_c"])
+    t_min, t_max = pf.get("nozzle_temp_min"), pf.get("nozzle_temp_max")
+    if isinstance(t_min, (int, float)) and isinstance(t_max, (int, float)) and 150 <= t_min <= t_max <= 350:
+        nozzle_temp_c = int(round((float(t_min) + float(t_max)) * 0.5))
+
     return {
         "material": mat,
+        "filament_name": str(pf.get("filament_name") or "").strip(),
+        "filament_id": str(pf.get("filament_id") or "").strip(),
+        "filament_slot": str(pf.get("filament_slot") or "").strip(),
+        "color_hex": str(pf.get("color_hex") or "").strip(),
         "nozzle_mm": round(nozzle, 2),
         "layer_height_mm": f"{layer_h:.2f}",
         "walls": int(walls),
@@ -141,8 +185,8 @@ def recommend_slicer_settings(
         "outer_wall_speed_mm_s": int(outer_speed),
         "tall_part_accel_cap_mm_s2": int(accel_cap),
         "elephant_foot_comp_mm": 0.15 if bed_contact >= 150.0 else 0.05,
-        "bed_temp_c": int(mat_info["bed_temp_c"]),
-        "nozzle_temp_c": int(mat_info["nozzle_temp_c"]),
+        "bed_temp_c": bed_temp_c,
+        "nozzle_temp_c": nozzle_temp_c,
         "rationale": _build_rationale(orientation, support_type, brim_mm, walls, infill_pattern, infill_pct, accel_cap),
     }
 

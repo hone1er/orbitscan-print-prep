@@ -307,3 +307,141 @@ def test_legacy_use_agent_flag_still_accepted(
     )
     assert resp.status_code == 200
     assert called == ["inherit_studio"]
+
+
+def test_skill_loaded_and_workspace_files_sent_to_advisor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    import httpx
+
+    skill = agent_advisor.load_print_prep_skill()
+    assert "Low Cost" in skill and "High Quality" in skill and "Repeatability" in skill
+
+    stl_path = tmp_path / "part.stl"
+    box = trimesh.creation.box(extents=(140.0, 60.0, 40.0))
+    box.export(stl_path)
+    png_path = tmp_path / "preview.png"
+    png_path.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 32)
+
+    _, cands = orientation_engine.solve_orientations(box)
+    settings = slicer_advisor.recommend_slicer_settings(cands[0], material="PETG", nozzle_mm="auto", quality_goal="structural")
+    assert settings["nozzle_mm"] == 0.6
+
+    captured: dict = {}
+
+    class _FakeAsyncClient:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            del headers
+            captured["url"] = url
+            captured["json"] = json or {}
+            return httpx.Response(
+                200,
+                request=httpx.Request("POST", url),
+                json={
+                    "ok": True,
+                    "used": True,
+                    "provider": "claude_code",
+                    "model": "sonnet",
+                    "text": (
+                        '{"nozzle_mm":0.6,"rotation_deg":[0,0,45],"support_threshold_deg":34,'
+                        '"support_top_z_mm":0.26,"support_interface_layers":3,'
+                        '"outer_wall_speed_mm_s":70,"tall_part_accel_cap_mm_s2":2500,'
+                        '"walls":5,"infill_pct":30,"infill_pattern":"cubic","brim_mm":6,'
+                        '"support_type":"tree_slim","note":"0.6mm saves ~40% time with strong XY walls"}'
+                    ),
+                },
+            )
+
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeAsyncClient)
+    prox = asyncio.run(
+        agent_advisor.consult_workflow_agent(
+            candidates=cands,
+            current_settings=settings,
+            material="PETG",
+            agent_mode="inherit_studio",
+            studio_advisor={
+                "endpoint": "http://127.0.0.1:8443/api/extensions/internal/agent-advise",
+                "token": "tok_ws_123",
+            },
+            source_mesh_path=stl_path,
+            preview_image_path=png_path,
+            part_filament={"material": "PETG", "filament_name": "Bambu PETG HF", "filament_id": "GFG02", "color_hex": "#00AE42"},
+            pre_simulation={"verdict": "PASS", "effective_height_to_base": 0.67},
+        )
+    )
+    ws_names = [f["name"] for f in captured["json"].get("workspace_files") or []]
+    assert set(ws_names) >= {"SKILL.md", "input_part.stl", "orientation_candidates.json", "part_context.json", "orientation_preview.png"}
+    assert len(captured["json"].get("images") or []) == 1
+    assert "Low Cost" in captured["json"]["system_prompt"]
+    assert prox["skill_used"] == "fdm-print-prep"
+    assert prox["overrides"]["nozzle_mm"] == 0.6
+    assert prox["overrides"]["rotation_deg"] == [0.0, 0.0, 45.0]
+    assert prox["overrides"]["support_top_z_mm"] == 0.26
+    assert prox["overrides"]["support_threshold_deg"] == 34
+    assert prox["overrides"]["outer_wall_speed_mm_s"] == 70
+
+
+def test_configured_3mf_embeds_full_bambu_settings_from_part_filament(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(server, "JOBS_DIR", tmp_path)
+    server._JOBS.clear()
+    client = TestClient(server.app)
+    box = trimesh.creation.box(extents=(80.0, 45.0, 25.0))
+    resp = client.post(
+        "/run",
+        json={
+            "stl_filename": "bracket.stl",
+            "stl_base64": _mesh_to_b64_stl(box),
+            "part_filament": {
+                "material": "PETG",
+                "filament_name": "Bambu PETG HF",
+                "filament_id": "GFG02",
+                "filament_slot": "ams:0:1",
+                "color_hex": "#00AE42",
+                "bed_temp": 75,
+                "nozzle_temp_min": 240,
+                "nozzle_temp_max": 250,
+            },
+            "fields": {
+                "printer_preset": "Bambu Lab H2D / H2C (325x320)",
+                "quality_goal": "structural",
+                "nozzle_mm": "0.6",
+                "agent_mode": "deterministic_only",
+            },
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    out = resp.json()["outputs"]
+    assert out["filament_name"] == "Bambu PETG HF"
+    assert out["filament_id"] == "GFG02"
+    assert out["nozzle_mm"] == "0.6"
+
+    threemf_path = tmp_path / resp.json()["job_id"] / out["oriented_3mf"]
+    assert threemf_path.is_file()
+    with zipfile.ZipFile(threemf_path, "r") as zf:
+        names = set(zf.namelist())
+        assert "Metadata/project_settings.config" in names
+        assert "Metadata/orbitscan_print_prep.json" in names
+        ps = json.loads(zf.read("Metadata/project_settings.config"))
+        assert ps["nozzle_diameter"] == ["0.6", "0.6"]
+        assert ps["filament_type"] == ["PETG"]
+        assert ps["filament_settings_id"] == ["Bambu PETG HF"]
+        assert ps["filament_colour"] == ["#00AE42"]
+        assert ps["nozzle_temperature"] == ["245"]
+        assert ps["textured_plate_temp"] == ["75"]
+        assert ps["wall_loops"] == "5"
+        assert ps["sparse_infill_pattern"] == "cubic"
+        assert ps["enable_support"] in ("0", "1")
+        assert ps["brim_type"] in ("no_brim", "outer_only")

@@ -1,0 +1,475 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Slicer-native Bambu Studio / OrcaSlicer `.3mf` exporter with full embedded print settings.
+
+Supports two paths:
+  1. Local allowlisted Bambu Studio / OrcaSlicer CLI (`shell=False`) with flattened `inherits`
+     chains so machine, nozzle, exact filament profile/color, layer height, walls, infill,
+     supports, brim, outer-wall speed, and acceleration limits are baked natively into
+     `Metadata/project_settings.config` (plus `Metadata/orbitscan_print_prep.json`).
+  2. Portable fallback using trimesh `.3mf` export + embedded `Metadata/project_settings.config`
+     and `Metadata/orbitscan_print_prep.json` when no local slicer CLI is installed or during tests.
+"""
+
+from __future__ import annotations
+
+import functools
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import zipfile
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import trimesh
+
+_HEX_RGB_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
+
+_INFILL_PATTERN_TO_BBL = {
+    "gyroid": "gyroid",
+    "cubic": "cubic",
+    "adaptive_cubic": "adaptivecubic",
+    "rectilinear": "zig-zag",
+}
+
+_SUPPORT_STYLE_MAP = {
+    "none": ("tree(auto)", "default", "0"),
+    "tree_slim": ("tree(auto)", "tree_slim", "1"),
+    "tree_auto": ("tree(auto)", "default", "1"),
+    "tree_strong": ("tree(auto)", "tree_strong", "1"),
+    "normal_snug": ("normal(auto)", "snug", "1"),
+}
+
+_PRESET_TO_BBL_TAG: Tuple[Tuple[str, Tuple[str, ...], str], ...] = (
+    ("h2c", ("H2C", "H2D"), "Bambu Lab H2C"),
+    ("h2d", ("H2D", "H2C"), "Bambu Lab H2D"),
+    ("h2s", ("H2S",), "Bambu Lab H2S"),
+    ("x1c", ("X1C", "X1 Carbon", "P1S"), "Bambu Lab X1 Carbon"),
+    ("p1s", ("P1S", "X1C"), "Bambu Lab P1S"),
+    ("p1p", ("P1P",), "Bambu Lab P1P"),
+    ("a1 mini", ("A1 mini", "A1M"), "Bambu Lab A1 mini"),
+    ("a1", ("A1",), "Bambu Lab A1"),
+)
+
+_SLICER_SPECS = (
+    (
+        "Bambu Studio",
+        ("/Applications/BambuStudio.app/Contents/MacOS/BambuStudio", "/Applications/Bambu Studio.app/Contents/MacOS/BambuStudio"),
+        ("bambu-studio", "BambuStudio"),
+    ),
+    (
+        "OrcaSlicer",
+        ("/Applications/OrcaSlicer.app/Contents/MacOS/OrcaSlicer",),
+        ("orca-slicer", "OrcaSlicer"),
+    ),
+)
+
+_MATERIAL_TO_BBL = {
+    "PLA": "PLA",
+    "PLA+": "PLA",
+    "PETG": "PETG",
+    "PETG-CF": "PETG-CF",
+    "ASA": "ASA",
+    "ABS": "ABS",
+    "TPU": "TPU",
+}
+
+
+def _safe_hex_color(raw: Any) -> str:
+    s = str(raw or "").strip()
+    if s and not s.startswith("#") and len(s) >= 6:
+        s = f"#{s[:6]}"
+    if len(s) >= 7:
+        s = s[:7]
+    return s.upper() if _HEX_RGB_RE.match(s) else ""
+
+
+def _resolve_preset_tags(printer_preset: str) -> Tuple[Tuple[str, ...], str]:
+    low = str(printer_preset or "").lower()
+    for needle, tags, model_name in _PRESET_TO_BBL_TAG:
+        if needle in low:
+            return tags, model_name
+    return ("H2C", "H2D"), "Bambu Lab H2C"
+
+
+def _nozzle_str(nozzle_mm: Any) -> str:
+    try:
+        val = float(nozzle_mm)
+    except (TypeError, ValueError):
+        val = 0.4
+    if val <= 0.25:
+        return "0.2"
+    if val >= 0.75:
+        return "0.8"
+    if val >= 0.55:
+        return "0.6"
+    return "0.4"
+
+
+def _detect_bbl_slicer() -> Optional[Tuple[str, Path, Path]]:
+    for name, mac_bins, cli_names in _SLICER_SPECS:
+        found: Optional[str] = None
+        if sys.platform == "darwin":
+            for mp in mac_bins:
+                p = Path(mp)
+                if p.is_file() and os.access(p, os.X_OK):
+                    found = str(p)
+                    break
+        if found is None:
+            for bn in cli_names:
+                hit = shutil.which(bn)
+                if hit:
+                    found = hit
+                    break
+        if found and ".app/Contents/MacOS/" in found:
+            app_root = Path(found.split(".app/Contents/MacOS/", 1)[0] + ".app")
+            bbl_root = app_root / "Contents" / "Resources" / "profiles" / "BBL"
+            if bbl_root.is_dir():
+                return name, Path(found), bbl_root
+    return None
+
+
+@functools.lru_cache(maxsize=12)
+def _index_dir_profiles(search_dir_str: str) -> Dict[str, Dict[str, Any]]:
+    search_dir = Path(search_dir_str)
+    by_name: Dict[str, Dict[str, Any]] = {}
+    if not search_dir.is_dir():
+        return by_name
+    for p in sorted(search_dir.rglob("*.json")):
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if isinstance(data, dict) and data.get("name"):
+            by_name[str(data["name"])] = data
+    return by_name
+
+
+def _flatten_bbl_profile(leaf_path: Path, search_dir: Path) -> Dict[str, Any]:
+    by_name = _index_dir_profiles(str(search_dir))
+    chain: List[Dict[str, Any]] = []
+    cur = json.loads(leaf_path.read_text(encoding="utf-8"))
+    seen: set[str] = set()
+    while isinstance(cur, dict):
+        chain.append(cur)
+        inh = cur.get("inherits")
+        if not inh or str(inh) in seen or str(inh) not in by_name:
+            break
+        seen.add(str(inh))
+        cur = by_name[str(inh)]
+    merged: Dict[str, Any] = {}
+    for layer in reversed(chain):
+        merged.update(layer)
+    return merged
+
+
+def _pick_machine_profile(bbl_root: Path, tags: Tuple[str, ...], model_name: str, nozzle_s: str) -> Optional[Path]:
+    mach_dir = bbl_root / "machine"
+    if not mach_dir.is_dir():
+        return None
+    exact = mach_dir / f"{model_name} {nozzle_s} nozzle.json"
+    if exact.is_file():
+        return exact
+    for tag in tags:
+        for p in sorted(mach_dir.glob("*.json")):
+            if "template" in p.name.lower():
+                continue
+            if tag.lower() in p.name.lower() and f"{nozzle_s} nozzle" in p.name.lower():
+                return p
+    fallback = mach_dir / f"{model_name} 0.4 nozzle.json"
+    if fallback.is_file():
+        return fallback
+    return None
+
+
+def _pick_process_profile(bbl_root: Path, tags: Tuple[str, ...], layer_h: str, nozzle_s: str) -> Optional[Path]:
+    proc_dir = bbl_root / "process"
+    if not proc_dir.is_dir():
+        return None
+    target_lh = float(layer_h or 0.20)
+    for tag in tags:
+        all_for_tag = [
+            p for p in sorted(proc_dir.glob(f"*@BBL {tag}.json"))
+            if "template" not in p.name.lower()
+        ]
+        # Filter nozzle-specific presets cleanly
+        if nozzle_s == "0.4":
+            cands = [p for p in all_for_tag if " nozzle" not in p.name]
+        else:
+            cands = [p for p in all_for_tag if f"{nozzle_s} nozzle" in p.name]
+        if not cands:
+            cands = [p for p in all_for_tag if " nozzle" not in p.name] or all_for_tag
+        if not cands:
+            continue
+        for pat in (f"{layer_h}mm Standard", f"{layer_h}mm High Quality", f"{layer_h}mm Optimal", f"{layer_h}mm"):
+            hit = next((p for p in cands if p.name.startswith(pat)), None)
+            if hit is not None:
+                return hit
+
+        def _lh_dist(p: Path) -> float:
+            m = re.match(r"^(\d+\.\d+)mm", p.name)
+            return abs(float(m.group(1)) - target_lh) if m else 9.9
+
+        return min(cands, key=_lh_dist)
+    return None
+
+
+def _pick_filament_profile(
+    bbl_root: Path,
+    tags: Tuple[str, ...],
+    material: str,
+    part_filament: Optional[Dict[str, Any]],
+) -> Optional[Path]:
+    fil_dir = bbl_root / "filament"
+    if not fil_dir.is_dir():
+        return None
+    pf = part_filament if isinstance(part_filament, dict) else {}
+    want_id = str(pf.get("filament_id") or "").strip().upper()
+    want_name = str(pf.get("filament_name") or "").strip().lower()
+    mat_up = _MATERIAL_TO_BBL.get(str(material or "PETG").upper().strip(), str(material or "PETG").upper().strip())
+
+    # 1. Match exact Bambu filament_id via @base.json inherits chain
+    if want_id:
+        base_names: set[str] = set()
+        for p in sorted(fil_dir.rglob("*@base.json")):
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if str(data.get("filament_id") or "").strip().upper() == want_id:
+                base_names.add(str(data.get("name") or p.stem).strip().lower())
+        if base_names:
+            for tag in tags:
+                for p in sorted(fil_dir.rglob(f"*@BBL {tag}.json")):
+                    if "0.2 nozzle" in p.name:
+                        continue
+                    try:
+                        data = json.loads(p.read_text(encoding="utf-8"))
+                    except Exception:
+                        continue
+                    if str(data.get("inherits") or "").strip().lower() in base_names:
+                        return p
+
+    # 2. Match filament display name
+    if want_name:
+        for tag in tags:
+            for p in sorted(fil_dir.rglob(f"*@BBL {tag}.json")):
+                if "0.2 nozzle" in p.name:
+                    continue
+                if want_name in p.name.lower():
+                    return p
+
+    # 3. Generic / Bambu Basic fallback
+    for tag in tags:
+        for pat in (
+            f"Generic {mat_up} @BBL {tag}.json",
+            f"Bambu {mat_up} Basic @BBL {tag}.json",
+            f"*{mat_up}*{tag}*.json",
+        ):
+            hits = [p for p in sorted(fil_dir.glob(pat)) if "0.2 nozzle" not in p.name]
+            if hits:
+                return hits[0]
+    return None
+
+
+def _scale_list_setting(existing: Any, value_str: str) -> Any:
+    if isinstance(existing, list) and len(existing) > 0:
+        return [value_str] * len(existing)
+    return value_str
+
+
+def build_process_overrides(proc_template: Dict[str, Any], settings: Dict[str, Any]) -> Dict[str, Any]:
+    """Map Print Prep settings onto exact Bambu Studio / OrcaSlicer process keys."""
+    sup_key = str(settings.get("support_type") or "tree_slim").strip().lower()
+    sup_type, sup_style, sup_enable = _SUPPORT_STYLE_MAP.get(sup_key, ("tree(auto)", "tree_slim", "1"))
+    brim_mm = int(settings.get("brim_mm") or 0)
+    infill_pat = _INFILL_PATTERN_TO_BBL.get(str(settings.get("infill_pattern") or "gyroid"), "gyroid")
+    outer_speed = str(int(settings.get("outer_wall_speed_mm_s") or 80))
+    accel_cap = str(int(settings.get("tall_part_accel_cap_mm_s2") or 3500))
+    return {
+        "layer_height": str(settings.get("layer_height_mm") or "0.20"),
+        "wall_loops": str(int(settings.get("walls") or 4)),
+        "sparse_infill_density": f"{int(settings.get('infill_pct') or 20)}%",
+        "sparse_infill_pattern": infill_pat,
+        "enable_support": sup_enable,
+        "support_type": sup_type,
+        "support_style": sup_style,
+        "support_threshold_angle": str(int(settings.get("support_threshold_deg") or 30)),
+        "support_on_build_plate_only": "1" if settings.get("support_on_build_plate_only", True) else "0",
+        "support_top_z_distance": f"{float(settings.get('support_top_z_mm') or 0.24):.2f}",
+        "support_interface_top_layers": str(int(settings.get("support_interface_layers") if settings.get("support_interface_layers") is not None else 2)),
+        "brim_type": "outer_only" if brim_mm > 0 else "no_brim",
+        "brim_width": str(brim_mm),
+        "elefant_foot_compensation": f"{float(settings.get('elephant_foot_comp_mm') if settings.get('elephant_foot_comp_mm') is not None else 0.15):.2f}",
+        "outer_wall_speed": _scale_list_setting(proc_template.get("outer_wall_speed"), outer_speed),
+        "default_acceleration": _scale_list_setting(proc_template.get("default_acceleration"), accel_cap),
+        "detect_thin_wall": "1" if settings.get("detect_thin_wall", True) else "0",
+    }
+
+
+def build_bambu_project_settings(
+    settings: Dict[str, Any],
+    *,
+    printer_preset: str,
+    part_filament: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Build portable Bambu Studio / OrcaSlicer `Metadata/project_settings.config` JSON."""
+    _, model_name = _resolve_preset_tags(printer_preset)
+    nozzle_s = _nozzle_str(settings.get("nozzle_mm", 0.4))
+    is_dual = any(t in model_name for t in ("H2C", "H2D"))
+    pf = part_filament if isinstance(part_filament, dict) else {}
+    mat = str(pf.get("material") or settings.get("material") or "PETG").upper().strip()
+    fil_name = str(pf.get("filament_name") or f"Generic {mat}").strip()
+    color_hex = _safe_hex_color(pf.get("color_hex")) or "#64748B"
+
+    proc_ov = build_process_overrides({}, settings)
+    return {
+        "printer_model": model_name,
+        "printer_settings_id": f"{model_name} {nozzle_s} nozzle",
+        "nozzle_diameter": [nozzle_s, nozzle_s] if is_dual else [nozzle_s],
+        "filament_settings_id": [fil_name],
+        "filament_type": [_MATERIAL_TO_BBL.get(mat, mat)],
+        "filament_colour": [color_hex],
+        "filament_ids": [str(pf.get("filament_id") or "")],
+        "nozzle_temperature": [str(int(settings.get("nozzle_temp_c") or 245))],
+        "textured_plate_temp": [str(int(settings.get("bed_temp_c") or 75))],
+        **proc_ov,
+    }
+
+
+def _inject_metadata_into_3mf(
+    src_3mf: Path,
+    dst_3mf: Path,
+    *,
+    print_prep_meta: Dict[str, Any],
+    fallback_project_settings: Optional[Dict[str, Any]] = None,
+    override_color_hex: str = "",
+) -> None:
+    tmp_path = dst_3mf.with_name(f".{dst_3mf.name}.tmp")
+    with zipfile.ZipFile(src_3mf, "r") as zin, zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as zout:
+        has_ps = False
+        for item in zin.infolist():
+            raw = zin.read(item.filename)
+            if item.filename == "Metadata/project_settings.config":
+                has_ps = True
+                if override_color_hex:
+                    try:
+                        ps = json.loads(raw.decode("utf-8"))
+                        if isinstance(ps, dict):
+                            ps["filament_colour"] = [override_color_hex]
+                            raw = json.dumps(ps, indent=4).encode("utf-8")
+                    except Exception:
+                        pass
+            if item.filename == "Metadata/orbitscan_print_prep.json":
+                continue
+            zout.writestr(item, raw)
+        if not has_ps and fallback_project_settings is not None:
+            zout.writestr(
+                "Metadata/project_settings.config",
+                json.dumps(fallback_project_settings, indent=4).encode("utf-8"),
+            )
+        zout.writestr(
+            "Metadata/orbitscan_print_prep.json",
+            json.dumps(print_prep_meta, indent=2).encode("utf-8"),
+        )
+    os.replace(tmp_path, dst_3mf)
+
+
+def export_configured_3mf(
+    oriented_mesh: trimesh.Trimesh,
+    stl_path: Path,
+    out_path: Path,
+    *,
+    settings: Dict[str, Any],
+    plan: Dict[str, Any],
+    printer_preset: str,
+    part_filament: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Export a slicer-ready `.3mf` embedding every decided filament, nozzle, layer, wall, infill, support, and brim setting."""
+    portable_ps = build_bambu_project_settings(settings, printer_preset=printer_preset, part_filament=part_filament)
+    safe_color = _safe_hex_color((part_filament or {}).get("color_hex"))
+    skip_cli = os.environ.get("ORBITSCAN_SKIP_SLICER_LAUNCH") == "1" or "PYTEST_CURRENT_TEST" in os.environ
+    slicer = None if skip_cli else _detect_bbl_slicer()
+
+    if slicer is not None:
+        slicer_name, slicer_bin, bbl_root = slicer
+        tags, model_name = _resolve_preset_tags(printer_preset)
+        nozzle_s = _nozzle_str(settings.get("nozzle_mm", 0.4))
+        mach_leaf = _pick_machine_profile(bbl_root, tags, model_name, nozzle_s)
+        proc_leaf = _pick_process_profile(bbl_root, tags, str(settings.get("layer_height_mm") or "0.20"), nozzle_s)
+        fil_leaf = _pick_filament_profile(bbl_root, tags, str(settings.get("material") or "PETG"), part_filament)
+        if mach_leaf and proc_leaf and fil_leaf:
+            with tempfile.TemporaryDirectory(prefix="orbitscan_3mf_cfg_", dir=str(out_path.parent)) as td:
+                tdir = Path(td)
+                mach_flat = _flatten_bbl_profile(mach_leaf, bbl_root / "machine")
+                proc_flat = _flatten_bbl_profile(proc_leaf, bbl_root / "process")
+                fil_flat = _flatten_bbl_profile(fil_leaf, bbl_root / "filament")
+                proc_flat.update(build_process_overrides(proc_flat, settings))
+                if safe_color:
+                    fil_flat["default_filament_colour"] = [safe_color]
+                mp, pp, fp = tdir / "machine.json", tdir / "process.json", tdir / "filament.json"
+                mp.write_text(json.dumps(mach_flat), encoding="utf-8")
+                pp.write_text(json.dumps(proc_flat), encoding="utf-8")
+                fp.write_text(json.dumps(fil_flat), encoding="utf-8")
+                raw_3mf = tdir / "cli_out.3mf"
+                cmd = [
+                    str(slicer_bin),
+                    "--arrange", "1",
+                    "--ensure-on-bed",
+                    "--load-settings", f"{mp};{pp}",
+                    "--load-filaments", str(fp),
+                    "--export-3mf", str(raw_3mf),
+                    str(stl_path),
+                ]
+                try:
+                    res = subprocess.run(cmd, capture_output=True, text=True, timeout=90, shell=False, check=False)
+                    if res.returncode == 0 and raw_3mf.is_file() and raw_3mf.stat().st_size > 0:
+                        _inject_metadata_into_3mf(
+                            raw_3mf,
+                            out_path,
+                            print_prep_meta=plan,
+                            fallback_project_settings=portable_ps,
+                            override_color_hex=safe_color,
+                        )
+                        return {
+                            "engine": "bambu_studio_cli",
+                            "slicer": slicer_name,
+                            "embedded_project_settings": True,
+                            "machine_preset": mach_leaf.name,
+                            "process_preset": proc_leaf.name,
+                            "filament_preset": fil_leaf.name,
+                        }
+                except Exception:
+                    pass
+
+    # Portable fallback (always produces a valid .3mf with full project_settings.config + print_prep metadata)
+    buf = io.BytesIO()
+    oriented_mesh.export(buf, file_type="3mf")
+    raw_bytes = buf.getvalue()
+    if not raw_bytes:
+        raise RuntimeError("Failed to export oriented 3MF archive")
+    with tempfile.NamedTemporaryFile(suffix=".3mf", dir=str(out_path.parent), delete=False) as tf:
+        tf.write(raw_bytes)
+        tmp_src = Path(tf.name)
+    try:
+        _inject_metadata_into_3mf(
+            tmp_src,
+            out_path,
+            print_prep_meta=plan,
+            fallback_project_settings=portable_ps,
+            override_color_hex=safe_color,
+        )
+    finally:
+        tmp_src.unlink(missing_ok=True)
+    return {
+        "engine": "embedded_project_settings",
+        "slicer": None,
+        "embedded_project_settings": True,
+        "machine_preset": portable_ps["printer_settings_id"],
+        "process_preset": "orbitscan_print_prep_custom",
+        "filament_preset": portable_ps["filament_settings_id"][0],
+    }

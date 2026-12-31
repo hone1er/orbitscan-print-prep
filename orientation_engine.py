@@ -15,7 +15,7 @@ import json
 import math
 import zipfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import trimesh
@@ -397,6 +397,34 @@ def evaluate_orientation(
         "floating_islands": int(floating_islands),
         "part_volume_cm3": round(part_volume_mm3 / 1000.0, 2),
     }
+
+
+def evaluate_custom_euler_orientation(
+    mesh: trimesh.Trimesh,
+    rotation_deg: Sequence[float],
+    *,
+    bed_dims_mm: Tuple[float, float, float],
+    visible_mask: np.ndarray,
+    quality_goal: str = "max_quality",
+) -> Dict[str, Any]:
+    """Evaluate a custom Euler XYZ rotation `[rx, ry, rz]` (degrees) with the same physics scorer."""
+    rx, ry, rz = [float(v) for v in rotation_deg[:3]]
+    rot4 = trimesh.transformations.euler_matrix(
+        math.radians(rx),
+        math.radians(ry),
+        math.radians(rz),
+        axes="sxyz",
+    )
+    rot3 = np.asarray(rot4[:3, :3], dtype=np.float64)
+    label = f"agent_euler_{rx:.0f}_{ry:.0f}_{rz:.0f}"
+    return evaluate_orientation(
+        mesh,
+        label,
+        rot3,
+        bed_dims_mm=bed_dims_mm,
+        visible_mask=visible_mask,
+        quality_goal=quality_goal,
+    )
 
 
 def solve_orientations(
