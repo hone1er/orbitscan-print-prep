@@ -43,7 +43,8 @@
   ],
   "outputs": [
     {"name": "oriented_model", "type": "string", "description": "Oriented STL filename"},
-    {"name": "oriented_3mf", "type": "string", "description": "Oriented 3MF filename with embedded print-prep metadata"},
+    {"name": "oriented_3mf", "type": "string", "description": "Print-ready 3MF filename: the oriented part with every chosen setting, for Bambu Studio"},
+    {"name": "settings_in_3mf", "type": "string", "description": "yes when a slicer loads the settings from the 3MF, no when it loads only the part"},
     {"name": "print_plan", "type": "string", "description": "Full orientation and slicer plan JSON filename"},
     {"name": "simulation_report", "type": "string", "description": "Layer-by-layer simulation report JSON filename"},
     {"name": "orientation_preview", "type": "string", "description": "4-panel orientation preview PNG filename"},

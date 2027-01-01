@@ -183,7 +183,7 @@ def test_extension_http_contract_3mf_metadata_pause_and_security(
             assert meta["readiness_verdict"] == "PASS"
 
         # Preview PNG exists and is valid PNG header
-        r_png = client.get(f"/jobs/{job_id}/artifacts/orientation_preview.png")
+        r_png = client.get(f"/jobs/{job_id}/artifacts/Mount_Cover_orientation_preview.png")
         assert r_png.status_code == 200 and r_png.content.startswith(b"\x89PNG")
 
         # Path traversal & symlink rejected
@@ -737,7 +737,7 @@ def test_locked_nozzle_never_overridden_and_comparison_staged(
     assert res["outputs"]["nozzle_mm"] == "0.6"
     assert res["outputs"]["walls"] == "5"
     assert res["outputs"]["brim_type"] == "outer_and_inner"
-    assert any(a["name"] == "orientation_comparison.png" for a in res["artifacts"])
+    assert any(a["name"].endswith("_orientation_comparison.png") for a in res["artifacts"])
 
     # Auto nozzle mode permits AI selection
     clamped_auto = agent_advisor.validate_and_clamp_advisor_json(
@@ -1140,3 +1140,46 @@ def test_summary_says_when_the_advisor_could_not_be_reached() -> None:
     down = {"used": False, "via": "studio_proxy", "reason": "Studio AI advisor proxy unavailable (HTTPStatusError)."}
     assert "No AI advice" in server._build_summary_text(orientation, settings, sim, down)
     assert "No AI advice" not in server._build_summary_text(orientation, settings, sim, {"used": False, "via": "none", "reason": "x"})
+
+
+def test_print_file_lists_its_own_settings_and_survives_a_restart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(server, "JOBS_DIR", tmp_path)
+    monkeypatch.setattr(server, "_JOBS", {})
+    mesh = _mesh_to_b64_stl(trimesh.creation.box(extents=(60.0, 40.0, 20.0)))
+    with TestClient(server.app) as client:
+        job_id = client.post("/run", json={
+            "session_name": "Horn cover / left", "stl_filename": "rebuilt_cad_mm.stl", "stl_base64": mesh,
+            "studio_advisor": {"endpoint": "http://127.0.0.1:1/x", "token": "one-time-pass"},
+            "fields": {"printer_preset": "Bambu Lab A1 (256x256)", "nozzle_mm": "0.6", "agent_mode": "deterministic_only"},
+        }).json()["job_id"]
+        done = _wait_for_job(client, job_id)
+        name = done["outputs"]["oriented_3mf"]
+        assert name == "Horn_cover_left_print_ready.3mf"
+        assert all(a["name"].startswith("Horn_cover_left_") for a in done["artifacts"])
+        entry = next(a for a in done["artifacts"] if a.get("role") == "slicer_project")
+        shown = {s["label"]: s["value"] for s in entry["settings"]}
+        assert entry["name"] == name and shown["Nozzle"] == "0.6 mm" and "A1" in shown["Printer"]
+        assert shown["Walls"] == done["outputs"]["walls"]
+        # No slicer runs in tests, so the file must not promise settings a slicer would ignore.
+        assert entry["settings_embedded"] is False and done["outputs"]["settings_in_3mf"] == "no"
+
+        assert "one-time-pass" not in (tmp_path / job_id / server._JOB_STATE_NAME).read_text()
+        assert client.get(f"/jobs/{job_id}/artifacts/{server._JOB_STATE_NAME}").status_code == 404
+
+        busy = tmp_path / "prep_busy"
+        busy.mkdir()
+        (busy / server._JOB_STATE_NAME).write_text(json.dumps({"job_id": "prep_busy", "status": "running"}))
+        monkeypatch.setattr(server, "_JOBS", {})
+        server._load_saved_jobs()
+        assert client.get(f"/jobs/{job_id}").json()["status"] == "completed"
+        assert client.get(f"/jobs/{job_id}/artifacts/{name}").status_code == 200
+        assert client.get("/jobs/prep_busy").json()["status"] == "failed"
+
+
+def test_generic_printer_is_never_written_as_a_bambu_lab_one(tmp_path: Path) -> None:
+    import bambu_3mf_exporter as exporter
+
+    settings = {"material": "PLA", "nozzle_mm": 0.4, "layer_height_mm": "0.20", "walls": 3, "brim_mm": 0, "support_type": "none"}
+    assert exporter.prepare_bambu_cli_profiles(tmp_path, settings=settings, printer_preset="Generic 220x220 Bed") is None
+    config = exporter.build_bambu_project_settings(settings, printer_preset="Generic 220x220 Bed")
+    assert "Bambu Lab" not in json.dumps(config) and config["wall_loops"] == "3"

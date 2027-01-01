@@ -7,8 +7,10 @@ import asyncio
 import base64
 import html
 import json
+import logging
 import os
 import re
+import unicodedata
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -19,7 +21,7 @@ from fastapi import Body, FastAPI, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse
 
 from agent_advisor import advisor_status, consult_workflow_agent
-from bambu_3mf_exporter import export_configured_3mf
+from bambu_3mf_exporter import describe_slicer_file, export_configured_3mf
 from orientation_engine import (
     _compute_visible_face_mask,
     apply_orientation,
@@ -44,15 +46,52 @@ JOBS_DIR.mkdir(parents=True, exist_ok=True)
 
 MAX_MODEL_BYTES = 120 * 1024 * 1024
 MESH_EXTS = (".stl", ".3mf", ".obj")
+_JOB_STATE_NAME = ".job.json"  # the leading dot keeps it out of the artifact route
+MAX_RESTORED_JOBS = 50
 _SAFE_JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 app = FastAPI(title="OrbitScan Print Prep, Orientation & Simulation", version="0.2.0")
 _JOBS: Dict[str, Dict[str, Any]] = {}
 _BG_TASKS: Set[asyncio.Task[Any]] = set()
+_logger = logging.getLogger(__name__)
 
 
 def _public_job(job: Dict[str, Any]) -> Dict[str, Any]:
     return {k: v for k, v in job.items() if not k.startswith("_")}
+
+
+def _save_job(job: Dict[str, Any]) -> None:
+    """Keep the job on disk so its files stay reachable after a restart (never the advisor pass or photos)."""
+    keep = {k: v for k, v in job.items() if k not in ("_studio_advisor", "_reference_photos")}
+    try:
+        path = JOBS_DIR / str(job["job_id"]) / _JOB_STATE_NAME
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(keep), encoding="utf-8")
+        os.replace(tmp, path)
+    except (OSError, TypeError, ValueError) as exc:
+        _logger.warning("Could not save job %s: %s", job.get("job_id"), exc)
+
+
+def _load_saved_jobs() -> None:
+    saved: List[Dict[str, Any]] = []
+    for path in JOBS_DIR.glob(f"prep_*/{_JOB_STATE_NAME}"):
+        try:
+            job = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(job, dict) or job.get("job_id") != path.parent.name:
+            continue
+        if job.get("status") in ("queued", "running"):
+            job.update({
+                "status": "failed",
+                "stage": "Interrupted",
+                "message": "Print Prep restarted while this job was running. Start it again.",
+                "needs_reply": False,
+                "open_questions": [],
+            })
+        saved.append(job)
+    for job in sorted(saved, key=lambda j: str(j.get("created_at") or ""))[-MAX_RESTORED_JOBS:]:
+        _JOBS.setdefault(job["job_id"], job)
 
 
 def _spawn_background_task(coro: Any) -> asyncio.Task[Any]:
@@ -228,9 +267,9 @@ async def _run_optimization_pipeline(
         part_filament=pf,
     )
 
-    preview_name = "orientation_preview.png"
+    preview_name = f"{stem}_orientation_preview.png"
     preview_path = _safe_within(jdir, jdir / preview_name)
-    comparison_name = "orientation_comparison.png"
+    comparison_name = f"{stem}_orientation_comparison.png"
     comparison_path = _safe_within(jdir, jdir / comparison_name)
     try:
         await asyncio.to_thread(render_orientation_comparison_sheet, mesh, candidates[:4], comparison_path, nozzle_mm=fin_nozzle)
@@ -454,11 +493,10 @@ async def _run_optimization_pipeline(
         }
 
     chosen = candidates[chosen_idx]
-    stl_name = f"oriented_{stem}.stl"
-    threemf_name = f"oriented_{stem}.3mf"
-    preview_name = "orientation_preview.png"
-    plan_name = "print_plan.json"
-    sim_name = "simulation_report.json"
+    stl_name = f"{stem}_oriented.stl"
+    threemf_name = f"{stem}_print_ready.3mf"
+    plan_name = f"{stem}_print_plan.json"
+    sim_name = f"{stem}_simulation_report.json"
 
     stl_path = _safe_within(jdir, jdir / stl_name)
     await asyncio.to_thread(oriented_mesh.export, str(stl_path))
@@ -501,6 +539,7 @@ async def _run_optimization_pipeline(
         part_filament=pf,
     )
     plan["configured_3mf"] = export_meta
+    slicer_file = await asyncio.to_thread(describe_slicer_file, threemf_path, export_meta)
 
     await asyncio.to_thread(render_orientation_preview, oriented_mesh, chosen, settings, sim_report, preview_path)
 
@@ -529,6 +568,8 @@ async def _run_optimization_pipeline(
             "relpath": name,
             "kind": kind,
             "size_bytes": fp.stat().st_size if fp.is_file() else 0,
+            # Studio shows this file first, with a download button and the settings inside it.
+            **({"role": "slicer_project", **slicer_file} if name == threemf_name else {}),
         })
 
     verdict = str(sim_report["verdict"])
@@ -575,6 +616,7 @@ async def _run_optimization_pipeline(
         "sacrificial_fins": str((chosen.get("sacrificial_fins") or {}).get("count") or 0),
         "brim_type": str(settings.get("brim_type") or ("outer_only" if int(settings.get("brim_mm") or 0) > 0 else "no_brim")),
         "brim_mm": str(settings["brim_mm"]),
+        "settings_in_3mf": "yes" if slicer_file["settings_embedded"] else "no",
         "configured_3mf_engine": str(export_meta.get("engine") or "embedded_project_settings"),
         "skill_used": str(agent_info.get("skill_used") or ""),
         "readiness_verdict": verdict,
@@ -697,7 +739,10 @@ async def run_job(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Could not parse 3D mesh: {exc}") from exc
 
-    stem = re.sub(r"[^A-Za-z0-9_-]+", "_", source_mesh_path.stem.replace("input_", "")).strip("_") or "part"
+    # The project's name makes the downloaded file easy to recognise; a bare file name is the fallback.
+    raw_stem = str(payload.get("session_name") or "") or source_mesh_path.stem.replace("input_", "")
+    raw_stem = unicodedata.normalize("NFKD", raw_stem).encode("ascii", "ignore").decode("ascii")
+    stem = re.sub(r"[^A-Za-z0-9-]+", "_", raw_stem).strip("_")[:60] or "part"
     studio_advisor = payload.get("studio_advisor") if isinstance(payload.get("studio_advisor"), dict) else None
     reference_photos = payload.get("reference_photos") if isinstance(payload.get("reference_photos"), list) else None
     printer_context = payload.get("printer_context") if isinstance(payload.get("printer_context"), dict) else None
@@ -730,6 +775,7 @@ async def run_job(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
         "_studio_advisor": studio_advisor,
     }
     _JOBS[job_id] = job
+    _save_job(job)
     _spawn_background_task(
         _execute_job_background(
             job_id,
@@ -820,6 +866,7 @@ async def _execute_job_background(
             "open_questions": [],
             "updated_at": _now_iso(),
         })
+    _save_job(job)
 
 
 @app.get("/jobs")
@@ -890,6 +937,7 @@ async def reply_job(job_id: str, payload: Dict[str, Any] = Body(...)) -> Dict[st
         outputs["ready_to_print"] = True
         job["message"] = "Approved by operator — ready for downstream handoff."
         job["updated_at"] = _now_iso()
+        _save_job(job)
         return {"ok": True, "job_id": job_id, "status": "completed", "outputs": outputs}
 
     # Otherwise re-run optimization asynchronously using operator notes & inline commands
@@ -945,6 +993,7 @@ async def reply_job(job_id: str, payload: Dict[str, Any] = Body(...)) -> Dict[st
         "open_questions": [],
         "updated_at": _now_iso(),
     })
+    _save_job(job)
     _spawn_background_task(
         _execute_job_background(
             job_id,
@@ -982,6 +1031,9 @@ async def get_artifact(job_id: str, name: str) -> FileResponse:
             "X-Content-Type-Options": "nosniff",
         },
     )
+
+
+_load_saved_jobs()
 
 
 if __name__ == "__main__":

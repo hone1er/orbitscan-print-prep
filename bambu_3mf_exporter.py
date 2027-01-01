@@ -67,6 +67,8 @@ def prepare_bambu_cli_profiles(
         return None
     slicer_name, slicer_bin, bbl_root = slicer
     tags, model_name = _resolve_preset_tags(printer_preset)
+    if not tags:
+        return None
     nozzle_s = _nozzle_str(settings.get("nozzle_mm", 0.4))
     material = str(settings.get("material") or (part_filament or {}).get("material") or "PETG").upper()
     layer_h = str(settings.get("layer_height_mm") or "0.20")
@@ -179,6 +181,8 @@ def _safe_hex_color(raw: Any) -> str:
 
 def _resolve_preset_tags(printer_preset: str) -> Tuple[Tuple[str, ...], str]:
     low = str(printer_preset or "").lower()
+    if low.startswith("generic"):
+        return (), ""  # an unknown printer must never be written into the file as a Bambu Lab one
     for needle, tags, model_name in _PRESET_TO_BBL_TAG:
         if needle in low:
             return tags, model_name
@@ -509,6 +513,8 @@ def build_bambu_project_settings(
         "textured_plate_temp": [str(int(settings.get("bed_temp_c") or 75))],
         **proc_ov,
     }
+    if not model_name:
+        del result["printer_model"], result["printer_settings_id"]
     if is_dual:
         result["extruder_max_nozzle_count"] = ["1", "6"] if "H2C" in model_name else ["1", "1"]
         _seed_multi_extruder_nozzles(result)
@@ -596,6 +602,48 @@ def _inject_metadata_into_3mf(
             json.dumps(print_prep_meta, indent=2).encode("utf-8"),
         )
     os.replace(tmp_path, dst_3mf)
+
+
+def _first(value: Any) -> str:
+    if isinstance(value, list):
+        value = value[0] if value else ""
+    return str(value if value is not None else "").strip()
+
+
+def describe_slicer_file(path: Path, export_meta: Dict[str, Any]) -> Dict[str, Any]:
+    """List the settings found inside the finished `.3mf`, so the person sees what their slicer will load."""
+    with zipfile.ZipFile(path) as zf:
+        cfg = json.loads(zf.read("Metadata/project_settings.config"))
+
+    def val(key: str) -> str:
+        return _first(cfg.get(key))
+
+    supports = "Off"
+    if val("enable_support") == "1":
+        style = val("support_style").replace("_", " ")
+        supports = ("Tree" if val("support_type").startswith("tree") else "Normal") + (
+            f", {style.removeprefix('tree ')}" if style not in ("", "default") else ""
+        )
+        supports += f", below {val('support_threshold_angle')}°"
+        supports += ", from the plate only" if val("support_on_build_plate_only") == "1" else ", anywhere"
+    brim = "None" if val("brim_type") == "no_brim" else f"{val('brim_width')} mm, {val('brim_type').replace('_', ' ')}"
+    rows = (
+        ("Printer", val("printer_settings_id")),
+        ("Nozzle", f"{val('nozzle_diameter')} mm"),
+        ("Filament", val("filament_settings_id") or val("filament_type")),
+        ("Plate", val("curr_bed_type")),
+        ("Layer height", f"{float(val('layer_height')):g} mm"),
+        ("Walls", val("wall_loops")),
+        ("Infill", f"{val('sparse_infill_density')} {val('sparse_infill_pattern')}"),
+        ("Supports", supports),
+        ("Brim", brim),
+        ("Outer wall speed", f"{val('outer_wall_speed')} mm/s"),
+    )
+    return {
+        "settings_embedded": bool(export_meta.get("embedded_project_settings")),
+        "opens_in": str(export_meta.get("slicer") or "your slicer"),
+        "settings": [{"label": k, "value": v} for k, v in rows if v],
+    }
 
 
 def export_configured_3mf(
@@ -697,8 +745,9 @@ def export_configured_3mf(
     return {
         "engine": "embedded_project_settings",
         "slicer": None,
-        "embedded_project_settings": True,
-        "machine_preset": portable_ps["printer_settings_id"],
+        # OrbitScan Studio can read these, but a slicer needs the full profile and loads only the part.
+        "embedded_project_settings": False,
+        "machine_preset": portable_ps.get("printer_settings_id", ""),
         "process_preset": "orbitscan_print_prep_custom",
         "filament_preset": portable_ps["filament_settings_id"][0],
     }
