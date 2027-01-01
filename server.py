@@ -14,7 +14,6 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set
 
-import numpy as np
 import trimesh
 from fastapi import Body, FastAPI, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse
@@ -26,6 +25,7 @@ from orientation_engine import (
     apply_orientation,
     evaluate_custom_euler_orientation,
     parse_bed_dims,
+    set_sacrificial_supports,
     solve_orientations,
 )
 from preview_renderer import render_orientation_comparison_sheet, render_orientation_preview
@@ -119,9 +119,44 @@ def _build_summary_text(
         lines.append(f"AI Advisor: applied refinements via {agent_info.get('provider')}{sk}.")
     if settings.get("extra_support_notes"):
         lines.append(f"Extra Support Notes: {settings['extra_support_notes']}")
+    fins = orientation.get("sacrificial_fins")
+    if fins:
+        lines.append(
+            f"Breakaway fins: {fins['count']} added to the print file on hidden faces ({fins['volume_cm3']} cm³). "
+            "Snap them off after printing; your CAD model is unchanged."
+        )
     for issue in sim_report.get("issues", [])[:4]:
         lines.append(issue)
     return "\n".join(lines)
+
+
+SLICED_CANDIDATES = 3
+
+
+async def _measure_candidates(
+    slices: Dict[int, tuple],
+    jdir: Path,
+    printer_preset: str,
+    part_filament: Dict[str, Any],
+    printer_context: Optional[Dict[str, Any]],
+) -> None:
+    """Slice the leading poses, two at a time, and put the real weight and time in their reports."""
+    gate = asyncio.Semaphore(2)
+
+    async def _one(stl: Path, settings: Dict[str, Any], sim: Dict[str, Any]) -> None:
+        async with gate:
+            check = await asyncio.to_thread(
+                simulate_with_local_slicer_cli,
+                stl,
+                jdir,
+                settings=settings,
+                printer_preset=printer_preset,
+                part_filament=part_filament,
+            )
+        apply_slicer_estimate(sim, check, settings, printer_context, part_filament)
+        stl.unlink(missing_ok=True)
+
+    await asyncio.gather(*(_one(*item) for item in slices.values()))
 
 
 async def _run_optimization_pipeline(
@@ -150,6 +185,8 @@ async def _run_optimization_pipeline(
     visible_faces = str(fields.get("visible_faces") or "auto").lower()
     nozzle_req = fields.get("nozzle_mm") if fields.get("nozzle_mm") not in (None, "") else "0.4"
     nozzle_locked = str(nozzle_req).strip().lower() != "auto"
+    fin_nozzle = float(nozzle_req) if nozzle_locked else 0.4
+    allow_sacrificial = str(fields.get("sacrificial_supports") or "auto").strip().lower() != "never"
     raw_agent_mode = str(fields.get("agent_mode") or "").strip().lower()
     if not raw_agent_mode:
         if "use_agent" in fields:
@@ -172,11 +209,14 @@ async def _run_optimization_pipeline(
         visible_faces=visible_faces,
         install_notes=install_notes,
         quality_goal=quality_goal,
+        allow_sacrificial=allow_sacrificial,
+        nozzle_mm=fin_nozzle,
     )
     if not candidates:
         raise ValueError("Could not generate orientation candidates for mesh")
 
     chosen_idx = 0
+    orientation_chosen = False
     settings = recommend_slicer_settings(
         candidates[chosen_idx],
         material=material,
@@ -191,7 +231,7 @@ async def _run_optimization_pipeline(
     comparison_name = "orientation_comparison.png"
     comparison_path = _safe_within(jdir, jdir / comparison_name)
     try:
-        await asyncio.to_thread(render_orientation_comparison_sheet, mesh, candidates[:4], comparison_path)
+        await asyncio.to_thread(render_orientation_comparison_sheet, mesh, candidates[:4], comparison_path, nozzle_mm=fin_nozzle)
     except Exception:
         pass
 
@@ -208,9 +248,11 @@ async def _run_optimization_pipeline(
     if raw_agent_mode in ("inherit_studio", "custom_override"):
         _report("Consulting AI advisor", "Comparing top orientations & requesting slicer tuning advice...")
         candidate_sims: List[Dict[str, Any]] = []
+        cand_sims: List[Dict[str, Any]] = []
+        slices: Dict[int, tuple] = {}
         pre_sim: Dict[str, Any] = {}
         for ci, cand in enumerate(candidates[:4]):
-            cand_mesh = await asyncio.to_thread(apply_orientation, mesh, cand)
+            cand_mesh = await asyncio.to_thread(apply_orientation, mesh, cand, nozzle_mm=fin_nozzle)
             cand_settings = recommend_slicer_settings(
                 cand,
                 material=material,
@@ -227,12 +269,22 @@ async def _run_optimization_pipeline(
                 printer_context=printer_context,
                 part_filament=pf,
             )
+            if do_simulate and ci < SLICED_CANDIDATES:
+                cand_stl = _safe_within(jdir, jdir / f"candidate_{ci}.stl")
+                await asyncio.to_thread(cand_mesh.export, str(cand_stl))
+                slices[ci] = (cand_stl, cand_settings, csim)
             if ci == 0:
                 pre_sim = csim
                 try:
                     await asyncio.to_thread(render_orientation_preview, cand_mesh, cand, cand_settings, pre_sim, preview_path)
                 except Exception:
                     pass
+            cand_sims.append(csim)
+
+        if slices:
+            _report("Slicing the leading orientations", "Measuring real filament and time for each pose...")
+            await _measure_candidates(slices, jdir, printer_preset, pf, printer_context)
+        for ci, (cand, csim) in enumerate(zip(candidates, cand_sims)):
             candidate_sims.append({
                 "index": ci,
                 "label": cand["label"],
@@ -241,7 +293,9 @@ async def _run_optimization_pipeline(
                 "support_waste_pct": csim["support_waste_pct"],
                 "estimated_total_grams": csim["estimated_total_grams"],
                 "estimated_print_time_min": csim["estimated_print_time_min"],
-                "cosmetic_support_pct": cand["cosmetic_support_pct"],
+                "estimate_source": csim.get("estimate_source", "geometry"),
+                "outside_support_pct": cand["cosmetic_support_pct"],
+                "sacrificial_fins": cand.get("sacrificial_fins"),
                 "issues": csim["issues"],
             })
 
@@ -271,11 +325,13 @@ async def _run_optimization_pipeline(
                 visible_faces=ov["visible_faces"],
                 install_notes=install_notes,
                 quality_goal=quality_goal,
+                allow_sacrificial=allow_sacrificial,
+                nozzle_mm=fin_nozzle,
             )
         eff_nozzle_for_recalc = nozzle_req if nozzle_locked else ov.get("nozzle_mm", nozzle_req)
         if "rotation_deg" in ov:
             bed_dims = parse_bed_dims(printer_preset)
-            vis_mask = _compute_visible_face_mask(np.asarray(mesh.face_normals, dtype=np.float64), eff_vis)
+            vis_mask = _compute_visible_face_mask(mesh, eff_vis)
             custom_cand = await asyncio.to_thread(
                 evaluate_custom_euler_orientation,
                 mesh,
@@ -304,6 +360,17 @@ async def _run_optimization_pipeline(
                 notes=install_notes,
                 part_filament=pf,
             )
+        if isinstance(ov.get("sacrificial_supports"), bool) and allow_sacrificial:
+            candidates[chosen_idx] = await asyncio.to_thread(
+                set_sacrificial_supports,
+                mesh,
+                candidates[chosen_idx],
+                ov["sacrificial_supports"],
+                printer_preset=printer_preset,
+                quality_goal=quality_goal,
+                nozzle_mm=fin_nozzle,
+            )
+        orientation_chosen = "candidate_index" in ov or "rotation_deg" in ov
         for k in (
             "nozzle_mm",
             "walls",
@@ -334,7 +401,7 @@ async def _run_optimization_pipeline(
 
     tuning_log: List[str] = []
     _report("Simulating printability", "Running geometric layer simulation...")
-    oriented_mesh = await asyncio.to_thread(apply_orientation, mesh, candidates[chosen_idx])
+    oriented_mesh = await asyncio.to_thread(apply_orientation, mesh, candidates[chosen_idx], nozzle_mm=fin_nozzle)
     sim_report: Dict[str, Any]
     if do_simulate:
         sim_report = await asyncio.to_thread(
@@ -354,13 +421,14 @@ async def _run_optimization_pipeline(
                 sim_report,
                 candidates,
                 chosen_idx,
+                orientation_chosen=orientation_chosen,
             )
             if not actions:
                 break
             tuning_log.extend(actions)
             chosen_idx = next_idx
             settings = next_settings
-            oriented_mesh = await asyncio.to_thread(apply_orientation, mesh, candidates[chosen_idx])
+            oriented_mesh = await asyncio.to_thread(apply_orientation, mesh, candidates[chosen_idx], nozzle_mm=fin_nozzle)
             sim_report = await asyncio.to_thread(
                 simulate_print_geometry,
                 oriented_mesh,
@@ -500,6 +568,7 @@ async def _run_optimization_pipeline(
         "infill_pattern": str(settings["infill_pattern"]),
         "support_type": str(settings["support_type"]),
         "extra_support_notes": str(settings.get("extra_support_notes") or ""),
+        "sacrificial_fins": str((chosen.get("sacrificial_fins") or {}).get("count") or 0),
         "brim_type": str(settings.get("brim_type") or ("outer_only" if int(settings.get("brim_mm") or 0) > 0 else "no_brim")),
         "brim_mm": str(settings["brim_mm"]),
         "configured_3mf_engine": str(export_meta.get("engine") or "embedded_project_settings"),

@@ -60,6 +60,7 @@
     {"name": "infill_pct", "type": "string", "description": "Recommended infill percentage"},
     {"name": "infill_pattern", "type": "string", "description": "Recommended infill pattern"},
     {"name": "support_type", "type": "string", "description": "Recommended support style"},
+    {"name": "sacrificial_fins", "type": "string", "description": "Number of breakaway fins added to the print file (0 when none)"},
     {"name": "brim_type", "type": "string", "description": "Recommended brim type: no_brim, outer_only, or outer_and_inner"},
     {"name": "brim_mm", "type": "string", "description": "Recommended brim width (mm)"},
     {"name": "readiness_verdict", "type": "string", "description": "Simulation verdict: PASS, WARN, or FAIL"},
@@ -107,7 +108,17 @@
       "name": "visible_faces",
       "label": "Visible / Cosmetic Faces (keep support-free)",
       "type": "select",
-      "options": ["auto", "top", "front", "top_and_front", "outer_sides", "none_functional"],
+      "options": ["auto", "outside", "top", "front", "top_and_front", "outer_sides", "none_functional"],
+      "default": "auto"
+    },
+    {
+      "name": "sacrificial_supports",
+      "label": "Breakaway Fins (print file only)",
+      "type": "select",
+      "options": [
+        {"value": "auto", "label": "Allow when they enable a better angle"},
+        {"value": "never", "label": "Never add"}
+      ],
       "default": "auto"
     },
     {

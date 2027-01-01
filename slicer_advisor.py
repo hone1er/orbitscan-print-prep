@@ -241,17 +241,26 @@ def tune_settings_from_simulation(
     sim_report: Dict[str, Any],
     candidates: List[Dict[str, Any]],
     current_idx: int,
+    *,
+    orientation_chosen: bool = False,
 ) -> Tuple[int, Dict[str, Any], List[str]]:
     """Iteratively adjust orientation/settings when simulation detects wobble, waste, or cosmetic risk."""
     updated = dict(settings)
     actions: List[str] = []
     next_idx = current_idx
     checks = {c["id"]: c for c in sim_report.get("checks", [])}
+    # Saving filament or height never justifies moving supports onto the outside surface.
+    alternative = candidates[current_idx + 1] if current_idx + 1 < len(candidates) and not orientation_chosen else None
+    if alternative and not (
+        alternative["fits_bed"]
+        and float(alternative["cosmetic_support_pct"]) <= max(1.0, float(candidates[current_idx]["cosmetic_support_pct"]))
+    ):
+        alternative = None
 
     # If bed fit failed or severe wobble and an alternative candidate has much lower H/B, try it
     wobble_chk = checks.get("stability_wobble", {})
     if wobble_chk.get("status") in ("WARN", "FAIL"):
-        if current_idx + 1 < len(candidates) and candidates[current_idx + 1]["fits_bed"]:
+        if alternative:
             cur_hb = float(candidates[current_idx]["height_to_base_ratio"])
             alt_hb = float(candidates[current_idx + 1]["height_to_base_ratio"])
             if alt_hb < cur_hb * 0.78:
@@ -273,7 +282,7 @@ def tune_settings_from_simulation(
     # Support waste tuning
     waste_chk = checks.get("support_waste", {})
     if waste_chk.get("status") in ("WARN", "FAIL"):
-        if current_idx + 1 < len(candidates) and candidates[current_idx + 1]["fits_bed"]:
+        if alternative:
             cur_w = float(candidates[current_idx]["support_waste_pct"])
             alt_w = float(candidates[current_idx + 1]["support_waste_pct"])
             if alt_w + 5.0 < cur_w and next_idx == current_idx:
@@ -291,7 +300,7 @@ def tune_settings_from_simulation(
 
     # Cosmetic face avoidance
     cos_chk = checks.get("cosmetic_surfaces", {})
-    if cos_chk.get("status") in ("WARN", "FAIL") and next_idx == current_idx:
+    if cos_chk.get("status") in ("WARN", "FAIL") and next_idx == current_idx and not orientation_chosen:
         for alt_i in range(current_idx + 1, min(len(candidates), current_idx + 6)):
             alt = candidates[alt_i]
             if alt["fits_bed"] and float(alt["cosmetic_support_pct"]) + 5.0 < float(candidates[current_idx]["cosmetic_support_pct"]):

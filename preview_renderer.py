@@ -11,6 +11,8 @@ import numpy as np
 import trimesh
 from PIL import Image, ImageDraw
 
+from orientation_engine import apply_orientation
+
 BG = (11, 17, 32)
 CARD = (17, 24, 39)
 BORDER = (45, 55, 72)
@@ -161,6 +163,8 @@ def render_orientation_comparison_sheet(
     mesh: trimesh.Trimesh,
     candidates: List[Dict[str, Any]],
     out_path: Path,
+    *,
+    nozzle_mm: float = 0.4,
 ) -> Path:
     """Render a 960x640 2x2 dark-mode comparison grid of up to the top 4 candidate orientations."""
     img = Image.new("RGB", (960, 640), BG)
@@ -177,11 +181,6 @@ def render_orientation_comparison_sheet(
         (16, 342, 472, 620),
         (488, 342, 944, 620),
     ]
-    base_verts = np.asarray(mesh.vertices, dtype=np.float64)
-    faces = np.asarray(mesh.faces, dtype=np.int64)
-    base_normals = np.asarray(mesh.face_normals, dtype=np.float64)
-    points, face_idx = _sample_surface(base_verts, faces)
-
     for idx, box in enumerate(quadrants):
         x0, y0, x1, y1 = box
         draw.rounded_rectangle(box, radius=10, fill=CARD, outline=BORDER, width=1)
@@ -198,14 +197,13 @@ def render_orientation_comparison_sheet(
             f"on visible faces {cand.get('cosmetic_support_pct', 0):.1f}%   support waste {cand.get('support_waste_pct', 0):.0f}%",
             fill=MUTED,
         )
-        rot = np.asarray(cand.get("rotation_3x3") or np.eye(3), dtype=np.float64)
-        floor_z = float((base_verts @ rot.T)[:, 2].min()) if len(base_verts) else 0.0
-        center_z = (base_verts @ rot.T)[faces].mean(axis=1)[:, 2] - floor_z
-        normals = base_normals @ rot.T
-        colors = _face_colors(normals, center_z)[face_idx]
+        placed = apply_orientation(mesh, cand, nozzle_mm=nozzle_mm)
+        points, face_idx = _sample_surface(np.asarray(placed.vertices), np.asarray(placed.faces))
+        normals = np.asarray(placed.face_normals, dtype=np.float64)
+        colors = _face_colors(normals, np.asarray(placed.triangles_center)[:, 2])[face_idx]
         mid = (x0 + x1) // 2
         for view_key, half in (("iso", (x0, y0 + 26, mid, y1)), ("iso_below", (mid, y0 + 26, x1, y1))):
-            _draw_surface(img, points @ rot.T, normals[face_idx], colors, view_key, half)
+            _draw_surface(img, points, normals[face_idx], colors, view_key, half)
         draw = ImageDraw.Draw(img)
 
     legend = "GREEN: Bed Contact   CYAN: Upper Visible   AMBER/RED: Overhang / Support"

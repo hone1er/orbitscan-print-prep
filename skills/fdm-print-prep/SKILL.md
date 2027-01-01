@@ -13,7 +13,7 @@ Inspect all files staged in your current working directory (when available):
 - `input_part.stl` — original calibrated mesh geometry.
 - `orientation_comparison.png` — **2×2 visual comparison grid of the top 4 orientations** (`#0`–`#3`), each seen from above (left) and from below (right), color-coded with green bed contact, cyan upper visible faces, and amber/red overhangs, plus per-candidate metrics headers.
 - `orientation_preview.png` — 4-panel visual render (ISO, Front, Side, Top) of the baseline `#0` orientation.
-- `orientation_candidates.json` — scored candidate orientations with `extents_mm`, `bed_contact_mm2`, `hull_area_mm2`, `height_to_base_ratio`, `wobble_risk`, `overhang_45_pct`, `overhang_60_pct`, `cosmetic_support_pct`, `support_waste_pct`, and `floating_islands`.
+- `orientation_candidates.json` — scored candidate orientations with `extents_mm`, `bed_contact_mm2`, `hull_area_mm2`, `height_to_base_ratio`, `wobble_risk`, `overhang_45_pct`, `overhang_60_pct`, `outside_support_pct`, `sacrificial_fins`, `support_waste_pct`, and `floating_islands`.
 - `part_context.json` — printer preset, **`nozzle_locked`** flag, **`baseline_settings`**, **`candidate_simulations`** (simulated verdicts/waste/time for top 4 orientations), **`printer_context`** (loaded AMS/HT/external spools, `unidentified_slots` holding a spool whose type the printer does not know, and the nozzles it reports on the toolheads and in the rack), inherited filament details, quality goal, and install notes.
 - `reference_photo_*.jpg` (optional) — real-world photos of the scanned part to identify cosmetic/installed faces and load-bearing features.
 
@@ -23,15 +23,41 @@ Inspect all files staged in your current working directory (when available):
   - Only choose a different nozzle freely when `nozzle_locked: false` (`nozzle_mm == "auto"`).
   - If the locked nozzle conflicts with thin walls (`< 1.2 × nozzle_mm`) or does not match `printer_context.synced_nozzles`, **keep the operator's `nozzle_mm`**, set `"needs_user_decision": true`, and add a concrete question to `"user_questions"`.
 
+## Outside Surface First (CRITICAL)
+
+The **outside** of the part is what people see and touch once it is installed. It must carry **zero support, or as close to zero as the part allows**.
+
+- `outside_support_pct` in `orientation_candidates.json` is the share of the outside surface that would need support. Aim for `0`; treat above `3` as a defect, and above `10` as unacceptable while any stable alternative exists.
+- Put supports, tabs, and seams on hidden faces: cavities, undersides, and mounting faces. Saving filament or time never justifies moving support onto the outside.
+- Check the reference photos and `install_notes` to confirm which side is the outside. If Studio marked the wrong side, set `visible_faces` and say why in `note`.
+- If every stable pose leaves support on the outside, pick the least bad one, set `needs_user_decision: true`, and name the affected area.
+
+## Looking Beyond Up, Down, Left and Right
+
+The candidates already cover the six basic directions, large flat faces, tilts of 15–75° about two axes, and one refinement around the leaders. The search is **bounded on purpose**:
+
+- Choose from the indexed candidates first. Propose **at most one** `rotation_deg`, and only when you can name the overhang or outside face it improves.
+- Do not loop over angles or ask for more rounds. If no pose is good, explain the trade-off and ask.
+- A tilt earns its place by clearing the outside surface, cutting steep overhang, or moving layer lines off the load path. A tilt that only looks clever is worse than a stable flat pose.
+
+## Sacrificial Supports Built Into the Print
+
+Some of the best angles cannot stand on their own. Candidates labelled `+fins` are held by **breakaway fins**: thin upright buttresses with a wide foot that lean on hidden faces and touch only through small tabs.
+
+- Set `"sacrificial_supports": true` to add fins to the pose you chose, or `false` to remove them. Studio builds them, checks that they make the part stable, and never lets them touch the outside.
+- Use them when a tilted or edge-standing pose clears the outside or removes steep overhang, and would otherwise tip or wobble.
+- Skip them when a flat pose is already clean and stable, or when a fin would be trapped where nobody can reach to snap it off. Ask if you cannot tell.
+- Fins are added to the print file only. Never describe them as a change to the CAD model.
+
 ## Multi-Orientation Evaluation Mandate
 
 Always compare **at least the top 4 candidates** in `orientation_candidates.json`, `part_context.json`'s `candidate_simulations`, and `orientation_comparison.png` before picking `candidate_index`:
 1. Bed contact area, rim thickness, and first-layer stability (`bed_contact_mm2 / hull_area_mm2`).
-2. Cosmetic face protection (`cosmetic_support_pct <= 1%` on visible installed surfaces).
+2. Outside surface protection (`outside_support_pct`, see above). This outranks filament and time.
 3. Overhang and bridge severity (`overhang_45_pct`, `overhang_60_pct`, `floating_islands`).
 4. Internal cavities / recesses (whether `support_on_build_plate_only: true` would leave internal ledges unsupported).
 5. Layer-line anisotropy (align bending/tensile loads on brackets, tabs, bolt bosses, and snap-fits along **XY perimeters**, not across Z layers).
-6. Support material share and total print time (`support_waste_pct`, `estimated_print_time_min`).
+6. Filament and print time. Where `estimate_source` is `slicer`, the weight and time are real slices; otherwise they are rough and usually too low.
 
 Summarize why the winning orientation beats the runners-up in `"orientation_comparison_notes"`.
 
@@ -83,7 +109,7 @@ Return **ONLY** one valid JSON object (no commentary outside JSON):
 
 ```json
 {
-  "visible_faces": "auto|top|front|top_and_front|outer_sides|none_functional",
+  "visible_faces": "auto|outside|top|front|top_and_front|outer_sides|none_functional",
   "candidate_index": 0,
   "rotation_deg": [0, 0, 0],
   "nozzle_mm": 0.6,
@@ -97,6 +123,7 @@ Return **ONLY** one valid JSON object (no commentary outside JSON):
   "support_top_z_mm": 0.24,
   "support_interface_layers": 2,
   "extra_support_notes": "Target any internal ledge, wide bridge, or slender overhang needing extra bracing.",
+  "sacrificial_supports": false,
   "brim_type": "no_brim|outer_only|outer_and_inner",
   "brim_mm": 6,
   "outer_wall_speed_mm_s": 80,

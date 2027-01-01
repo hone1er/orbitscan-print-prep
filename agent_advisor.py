@@ -111,7 +111,7 @@ _KNOWN_ADVISOR_KEYS = frozenset({
     "visible_faces", "candidate_index", "rotation_deg", "nozzle_mm", "layer_height_mm",
     "walls", "infill_pct", "infill_pattern", "support_type", "support_threshold_deg",
     "support_on_build_plate_only", "support_top_z_mm", "support_interface_layers",
-    "extra_support_notes", "brim_type", "brim_mm", "outer_wall_speed_mm_s",
+    "extra_support_notes", "sacrificial_supports", "brim_type", "brim_mm", "outer_wall_speed_mm_s",
     "tall_part_accel_cap_mm_s2", "elephant_foot_comp_mm", "orientation_comparison_notes",
     "needs_user_decision", "user_questions", "note",
 })
@@ -184,6 +184,8 @@ def validate_and_clamp_advisor_json(
     for str_key in ("note", "extra_support_notes", "orientation_comparison_notes"):
         if isinstance(raw.get(str_key), str) and raw[str_key].strip():
             out[str_key] = raw[str_key].strip()[:240]
+    if isinstance(raw.get("sacrificial_supports"), bool):
+        out["sacrificial_supports"] = raw["sacrificial_supports"]
     if isinstance(raw.get("needs_user_decision"), bool):
         out["needs_user_decision"] = raw["needs_user_decision"]
     if isinstance(raw.get("user_questions"), list):
@@ -299,7 +301,8 @@ async def consult_workflow_agent(
             "extents_mm": c["extents_mm"],
             "wobble_risk": c["wobble_risk"],
             "height_to_base_ratio": c["height_to_base_ratio"],
-            "cosmetic_support_pct": c["cosmetic_support_pct"],
+            "outside_support_pct": c["cosmetic_support_pct"],
+            "sacrificial_fins": c.get("sacrificial_fins"),
             "support_waste_pct": c["support_waste_pct"],
             "overhang_45_pct": c.get("overhang_45_pct"),
             "overhang_60_pct": c.get("overhang_60_pct"),
@@ -402,16 +405,16 @@ async def consult_workflow_agent(
     )
     prompt = (
         "Follow the `fdm-print-prep` skill to compare the top 4 orientations (orientation_comparison.png and "
-        "candidate_simulations), evaluate extra support beyond default, brim_type/width, and all common FDM issues, "
+        "candidate_simulations), keep the outside surface at or near zero support, evaluate extra support beyond default, brim_type/width, and all common FDM issues, "
         "and escalate hardware/consumable conflicts via needs_user_decision + user_questions.\n"
         f"{lock_rule}\n"
         "Return ONLY a single JSON object with keys:\n"
-        '{"visible_faces":"auto|top|front|top_and_front|outer_sides|none_functional",'
+        '{"visible_faces":"auto|outside|top|front|top_and_front|outer_sides|none_functional",'
         f'"candidate_index":0,"nozzle_mm":{eff_nozzle},"layer_height_mm":"{current_settings.get("layer_height_mm") or "0.20"}","walls":{current_settings.get("walls") or 4},"infill_pct":{current_settings.get("infill_pct") or 20},'
         '"infill_pattern":"gyroid|cubic|adaptive_cubic|rectilinear",'
         '"support_type":"none|tree_slim|tree_auto|tree_strong|normal_snug",'
         '"support_threshold_deg":32,"support_on_build_plate_only":true,"support_top_z_mm":0.24,'
-        '"support_interface_layers":2,"extra_support_notes":"...","brim_type":"no_brim|outer_only|outer_and_inner","brim_mm":4,'
+        '"support_interface_layers":2,"extra_support_notes":"...","sacrificial_supports":false,"brim_type":"no_brim|outer_only|outer_and_inner","brim_mm":4,'
         '"outer_wall_speed_mm_s":80,"tall_part_accel_cap_mm_s2":3500,"elephant_foot_comp_mm":0.15,'
         '"orientation_comparison_notes":"...","needs_user_decision":false,"user_questions":[],"note":"short rationale"}\n'
         "(Optionally include \"rotation_deg\":[rx,ry,rz] only if better than every indexed candidate.)\n"
@@ -442,14 +445,14 @@ async def consult_workflow_agent(
         try:
             # Self-signed local dev certs are permitted strictly on verified loopback hosts only.
             async with httpx.AsyncClient(
-                timeout=95.0,
+                timeout=180.0,
                 follow_redirects=False,
                 verify=False if is_https else True,
             ) as client:
                 proxy_body: Dict[str, Any] = {
                     "system_prompt": system_prompt,
                     "prompt": prompt,
-                    "timeout_s": 90.0,
+                    "timeout_s": 170.0,
                 }
                 if images:
                     proxy_body["images"] = images

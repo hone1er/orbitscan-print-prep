@@ -6,6 +6,10 @@ Scores candidate orientations across:
 - Tall-part anti-wobble stability (base hull contact, min rotated width, CoM ratio & containment)
 - Support strength vs. waste (overhang area >45°/>60°, floating islands, estimated support column volume)
 - Print height efficiency and build-plate fit
+
+The search is bounded: basic directions and flat faces, then a fixed fan of tilts, then one
+refinement around the leaders, and last a few poses held by breakaway fins. It never evaluates
+more than `MAX_ORIENTATIONS` free-standing and `MAX_BRACED_TRIALS * 3` braced rotations.
 """
 
 from __future__ import annotations
@@ -19,7 +23,9 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import trimesh
-from scipy.spatial import ConvexHull
+from scipy.spatial import ConvexHull, cKDTree
+
+from sacrificial_supports import braced_base, build_fins, fins_summary, lean_axes, merge_fins
 
 PRINTER_BEDS_MM: Dict[str, Tuple[float, float, float]] = {
     "Bambu Lab H2D / H2C (325x320)": (325.0, 320.0, 325.0),
@@ -30,7 +36,15 @@ PRINTER_BEDS_MM: Dict[str, Tuple[float, float, float]] = {
 }
 
 DEFAULT_BED_MM = (325.0, 320.0, 325.0)
-VISIBLE_FACE_MODES = ("auto", "top", "front", "top_and_front", "outer_sides", "none_functional")
+VISIBLE_FACE_MODES = ("auto", "outside", "top", "front", "top_and_front", "outer_sides", "none_functional")
+
+MAX_ORIENTATIONS = 48
+TILT_ANGLES_DEG = (15.0, 30.0, 45.0, 60.0, 75.0)
+REFINE_STEP_DEG = 8.0
+MIN_DISTINCT_DEG = 7.0  # closer build directions than this are the same choice to an operator
+MAX_BRACED_TRIALS = 4
+LEAN_ANGLES_DEG = (0.0, 12.0, 24.0)
+OUTSIDE_SUPPORT_OK_PCT = 3.0  # "minimal or zero" support on the outside surface
 
 _CARDINAL_CANDIDATES: Tuple[Tuple[str, np.ndarray], ...] = (
     ("upright_+Z", np.eye(3, dtype=np.float64)),
@@ -61,7 +75,9 @@ def infer_visible_faces(requested: str, install_notes: str = "") -> str:
     if req in VISIBLE_FACE_MODES and req != "auto":
         return req
     notes = str(install_notes or "").lower()
-    has_top = any(k in notes for k in ("top", "lid", "cap", "cover", "logo", "emblem", "text", "bezel"))
+    if any(k in notes for k in ("outside", "outer", "exterior", "cover", "sleeve", "housing", "shell", "enclosure")):
+        return "outside"
+    has_top = any(k in notes for k in ("top", "lid", "cap", "logo", "emblem", "text", "bezel"))
     has_front = any(k in notes for k in ("front", "faceplate", "panel", "facade", "display", "screen"))
     if any(k in notes for k in ("hidden", "internal", "bracket", "functional", "no cosmetic", "inside")):
         if not has_top and not has_front:
@@ -72,9 +88,9 @@ def infer_visible_faces(requested: str, install_notes: str = "") -> str:
         return "front"
     if has_top:
         return "top"
-    if any(k in notes for k in ("outer", "exterior", "sleeve", "housing", "shell", "enclosure", "sides")):
+    if "sides" in notes:
         return "outer_sides"
-    return "top_and_front"
+    return "outside"
 
 
 def _rotation_from_vectors(a: np.ndarray, b: np.ndarray) -> np.ndarray:
@@ -136,8 +152,70 @@ def _point_in_hull_margin(pt_xy: np.ndarray, hull: Optional[ConvexHull]) -> floa
     return float(-np.max(vals))
 
 
-def _compute_visible_face_mask(orig_normals: np.ndarray, visible_mode: str) -> np.ndarray:
+def _distance_to_hull_along_normal(points: np.ndarray, normals: np.ndarray, planes: np.ndarray) -> np.ndarray:
+    """How far each point travels along its normal before leaving the convex hull."""
+    out = np.empty(len(points))
+    for i in range(0, len(points), 4000):
+        gap = -(points[i : i + 4000] @ planes[:, :3].T + planes[:, 3])
+        rate = normals[i : i + 4000] @ planes[:, :3].T
+        with np.errstate(divide="ignore", invalid="ignore"):
+            reach = np.where(rate > 1e-6, np.maximum(gap, 0.0) / rate, np.inf)
+        out[i : i + 4000] = reach.min(axis=1)
+    return out
+
+
+def detect_outside_faces(mesh: trimesh.Trimesh) -> np.ndarray:
+    """Mask the exterior surface of a shell, or the hull-side faces of a solid part.
+
+    Across a thin wall, the side nearer the convex hull is the outside; the other faces the cavity.
+    """
+    normals = np.asarray(mesh.face_normals, dtype=np.float64)
+    centers = np.asarray(mesh.triangles_center, dtype=np.float64)
+    areas = np.asarray(mesh.area_faces, dtype=np.float64)
+    fallback = (normals[:, 2] >= 0.60) | (normals[:, 1] <= -0.60)
+    try:
+        equations = ConvexHull(np.asarray(mesh.vertices, dtype=np.float64)).equations
+    except Exception:
+        return fallback
+    planes = np.unique(np.round(equations, 2), axis=0)
+    hull_dist = _distance_to_hull_along_normal(centers, normals, planes)
+    diagonal = float(np.linalg.norm(mesh.extents))
+    outside = hull_dist <= max(1.5, diagonal * 0.03)
+
+    # Pair each face with the opposite side of its wall, using evenly spread surface samples.
+    rng = np.random.default_rng(0)
+    idx = rng.choice(len(areas), size=40_000, p=areas / areas.sum())
+    tri = np.asarray(mesh.triangles)[idx]
+    weights = rng.dirichlet((1.0, 1.0, 1.0), size=len(idx))
+    tree = cKDTree((tri * weights[:, :, None]).sum(axis=1))
+    unpaired = np.ones(len(centers), dtype=bool)
+    for wall in (0.8, 1.6, 2.4, 3.2, 4.5, 6.0):
+        todo = np.flatnonzero(unpaired)
+        if len(todo) == 0:
+            break
+        dist, near = tree.query(centers[todo] - normals[todo] * wall, distance_upper_bound=max(1.2, wall * 0.4))
+        hit = np.isfinite(dist)
+        todo, opposite = todo[hit], idx[near[hit]]
+        facing = np.einsum("ij,ij->i", normals[todo], normals[opposite]) < -0.7
+        todo, opposite = todo[facing], opposite[facing]
+        margin = hull_dist[opposite] - hull_dist[todo]
+        tie = np.abs(margin) < 0.5  # a flat plate has no inside: assume the top or front shows
+        outside[todo] = np.where(tie, fallback[todo], margin > 0)
+        unpaired[todo] = False
+
+    # Let neighbors outvote stray faces, comparing only faces that point the same way.
+    _, near = tree.query(centers, k=15)
+    same_way = np.einsum("ij,ikj->ik", normals, normals[idx[near]]) > 0.5
+    votes = same_way.sum(axis=1)
+    share = (outside[idx[near]] & same_way).sum(axis=1) / np.maximum(votes, 1)
+    return np.where(votes >= 5, share > 0.5, outside)
+
+
+def _compute_visible_face_mask(mesh: trimesh.Trimesh, visible_mode: str) -> np.ndarray:
     """Mask of original mesh faces treated as visible cosmetic surfaces after installation."""
+    if visible_mode == "outside":
+        return detect_outside_faces(mesh)
+    orig_normals = np.asarray(mesh.face_normals, dtype=np.float64)
     if visible_mode == "none_functional":
         return np.zeros(len(orig_normals), dtype=bool)
     nz = orig_normals[:, 2]
@@ -148,7 +226,7 @@ def _compute_visible_face_mask(orig_normals: np.ndarray, visible_mode: str) -> n
         return ny <= -0.60
     if visible_mode == "outer_sides":
         return np.abs(nz) < 0.55
-    # top_and_front (default cosmetic assumption)
+    # top_and_front
     return (nz >= 0.60) | (ny <= -0.60)
 
 
@@ -162,7 +240,7 @@ def generate_candidate_orientations(
     max_planar_faces: int = 4,
     include_tilts: bool = True,
 ) -> List[Tuple[str, np.ndarray]]:
-    """Build deduplicated candidate rotations: 6 cardinals, top planar faces -> -Z, plus cosmetic tilts."""
+    """Build deduplicated first-round rotations: 6 cardinals, large flat faces down, and a fan of tilts."""
     out: List[Tuple[str, np.ndarray]] = []
     seen: set[Tuple[int, ...]] = set()
 
@@ -201,11 +279,11 @@ def generate_candidate_orientations(
             _add(f"planar_face_{rank}", rot)
 
     if include_tilts:
-        for deg in (30.0, 45.0):
-            rad = math.radians(deg)
-            _add(f"tilt_X_{int(deg)}deg", trimesh.transformations.rotation_matrix(rad, [1.0, 0.0, 0.0])[:3, :3])
-            _add(f"tilt_-X_{int(deg)}deg", trimesh.transformations.rotation_matrix(-rad, [1.0, 0.0, 0.0])[:3, :3])
-            _add(f"tilt_Y_{int(deg)}deg", trimesh.transformations.rotation_matrix(rad, [0.0, 1.0, 0.0])[:3, :3])
+        for deg in TILT_ANGLES_DEG:
+            for axis, name in (((1.0, 0.0, 0.0), "X"), ((0.0, 1.0, 0.0), "Y")):
+                for sign in (1, -1):
+                    rot = trimesh.transformations.rotation_matrix(math.radians(sign * deg), axis)[:3, :3]
+                    _add(f"tilt_{'-' if sign < 0 else ''}{name}_{int(deg)}deg", rot)
 
     return out
 
@@ -372,8 +450,16 @@ def evaluate_orientation(
     if goal == "structural":
         score -= min(25.0, math.sqrt(max(0.0, hull_area)) * 0.25)
 
+    wobble_penalty = (
+        max(0.0, height_to_base - 1.8) * w_wobble * 10.0
+        + max(0.0, com_to_base - 1.0) * w_wobble * 6.0
+        + (0.0 if com_inside else 140.0)
+    )
+
     return {
         "label": label,
+        "wobble_penalty": round(wobble_penalty, 3),
+        "sacrificial_supports": False,
         "rotation_3x3": [[round(float(x), 6) for x in row] for row in rot],
         "score": round(float(score), 3),
         "fits_bed": bool(fits_bed),
@@ -434,29 +520,154 @@ def solve_orientations(
     visible_faces: str = "auto",
     install_notes: str = "",
     quality_goal: str = "max_quality",
+    allow_sacrificial: bool = True,
+    nozzle_mm: float = 0.4,
 ) -> Tuple[str, List[Dict[str, Any]]]:
     """Evaluate candidate orientations and return `(effective_visible_mode, sorted_candidates)`."""
     bed_dims = parse_bed_dims(printer_preset)
     eff_vis = infer_visible_faces(visible_faces, install_notes)
-    vis_mask = _compute_visible_face_mask(np.asarray(mesh.face_normals, dtype=np.float64), eff_vis)
-    raw_cands = generate_candidate_orientations(mesh)
-    scored = [
-        evaluate_orientation(
+    vis_mask = _compute_visible_face_mask(mesh, eff_vis)
+
+    def _score(label: str, rot: np.ndarray) -> Dict[str, Any]:
+        return evaluate_orientation(
+            mesh, label, rot, bed_dims_mm=bed_dims, visible_mask=vis_mask, quality_goal=quality_goal
+        )
+
+    scored = [_score(label, rot) for label, rot in generate_candidate_orientations(mesh)[:MAX_ORIENTATIONS]]
+    scored.sort(key=_preference)
+    for lead in distinct_orientations(scored)[:3]:
+        base_rot = np.asarray(lead["rotation_3x3"], dtype=np.float64)
+        for axis, name in (((1.0, 0.0, 0.0), "X"), ((0.0, 1.0, 0.0), "Y")):
+            for sign in (1, -1):
+                if len(scored) >= MAX_ORIENTATIONS:
+                    break
+                step = trimesh.transformations.rotation_matrix(math.radians(sign * REFINE_STEP_DEG), axis)[:3, :3]
+                scored.append(_score(f"{lead['label']}{'+' if sign > 0 else '-'}{int(REFINE_STEP_DEG)}{name}", step @ base_rot))
+    scored.sort(key=_preference)
+    ranked = distinct_orientations(scored)
+    if allow_sacrificial:
+        # Angles that only fail because they would tip: try holding them with breakaway fins.
+        unstable = [c for c in ranked if c["fits_bed"] and c["wobble_risk"] != "low" and c["wobble_penalty"] > 0]
+        unstable.sort(key=lambda c: (c["cosmetic_support_pct"] > OUTSIDE_SUPPORT_OK_PCT, c["score"] - c["wobble_penalty"]))
+        for cand in unstable[:MAX_BRACED_TRIALS]:
+            base_rot = np.asarray(cand["rotation_3x3"], dtype=np.float64)
+            for axis in lean_axes(_rotate_to_bed(mesh, cand), vis_mask)[:1]:
+                for lean in LEAN_ANGLES_DEG:
+                    rot = trimesh.transformations.rotation_matrix(math.radians(lean), axis)[:3, :3] @ base_rot
+                    pose = _score(f"{cand['label']}_lean{int(lean)}" if lean else cand["label"], rot)
+                    braced = brace_candidate(mesh, pose, vis_mask, bed_dims_mm=bed_dims, nozzle_mm=nozzle_mm)
+                    if braced is not None:
+                        ranked.append(braced)
+        ranked.sort(key=_preference)
+        ranked = distinct_orientations(ranked)
+    for cand in ranked:
+        cand["visible_mode"] = eff_vis
+    return eff_vis, ranked
+
+
+def brace_candidate(
+    mesh: trimesh.Trimesh,
+    cand: Dict[str, Any],
+    visible_mask: np.ndarray,
+    *,
+    bed_dims_mm: Tuple[float, float, float],
+    nozzle_mm: float = 0.4,
+) -> Optional[Dict[str, Any]]:
+    """Return the candidate held by breakaway fins, or None when fins cannot make it stable."""
+    oriented = _rotate_to_bed(mesh, cand)
+    fins = build_fins(oriented, visible_mask, nozzle_mm=nozzle_mm)
+    if not fins:
+        return None
+    base_width, hull_area, hull = _min_rect_width_and_hull_area(braced_base(oriented, fins))
+    com = np.asarray(cand["com_xyz_mm"], dtype=np.float64)
+    margin = _point_in_hull_margin(com[:2], hull)
+    height = float(cand["extents_mm"][2])
+    ratio = height / max(base_width, 1.0)
+    span = np.ptp(np.vstack([oriented.vertices, *[f.vertices for f in fins]]), axis=0)
+    fits = span[2] <= bed_dims_mm[2] and sorted(span[:2]) <= sorted(bed_dims_mm[:2]) and max(span[:2]) <= max(bed_dims_mm[:2])
+    if margin < 3.0 or ratio >= 2.8 or not fits:
+        return None
+    info = fins_summary(fins)
+    return {
+        **cand,
+        "label": f"{cand['label']}+fins",
+        "sacrificial_supports": True,
+        "sacrificial_fins": info,
+        "score": round(cand["score"] - cand["wobble_penalty"] + 15.0 + info["volume_cm3"], 3),
+        "wobble_penalty": 0.0,
+        "wobble_risk": "low",
+        "extents_mm": [round(float(v), 2) for v in span],
+        "hull_area_mm2": round(hull_area, 2),
+        "min_base_width_mm": round(base_width, 2),
+        "height_to_base_ratio": round(ratio, 2),
+        "com_to_base_ratio": round(float(com[2]) / max(base_width, 1.0), 2),
+        "com_inside_base": True,
+        "com_margin_mm": round(margin, 2),
+    }
+
+
+def _preference(cand: Dict[str, Any]) -> Tuple[bool, bool, float]:
+    """Fit first, then a clean and stable outside surface, then the weighted score."""
+    clean = cand["cosmetic_support_pct"] <= OUTSIDE_SUPPORT_OK_PCT and cand["wobble_risk"] != "high"
+    return (not cand["fits_bed"], not clean, cand["score"])
+
+
+def distinct_orientations(ranked: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Drop rotations whose build direction nearly repeats a better-ranked one."""
+    kept: List[Dict[str, Any]] = []
+    ups: List[np.ndarray] = []
+    limit = math.cos(math.radians(MIN_DISTINCT_DEG))
+    for cand in ranked:
+        up = np.asarray(cand["rotation_3x3"], dtype=np.float64)[2]
+        if all(float(up @ other) < limit for other in ups):
+            kept.append(cand)
+            ups.append(up)
+    return kept
+
+
+def set_sacrificial_supports(
+    mesh: trimesh.Trimesh,
+    cand: Dict[str, Any],
+    wanted: bool,
+    *,
+    printer_preset: str,
+    quality_goal: str = "max_quality",
+    nozzle_mm: float = 0.4,
+) -> Dict[str, Any]:
+    """Add or remove breakaway fins on a chosen pose; unchanged when fins cannot hold it."""
+    if bool(cand.get("sacrificial_supports")) == wanted:
+        return cand
+    mode = str(cand.get("visible_mode") or "outside")
+    mask = _compute_visible_face_mask(mesh, mode)
+    bed = parse_bed_dims(printer_preset)
+    if wanted:
+        changed = brace_candidate(mesh, cand, mask, bed_dims_mm=bed, nozzle_mm=nozzle_mm) or cand
+    else:
+        changed = evaluate_orientation(
             mesh,
-            label,
-            rot,
-            bed_dims_mm=bed_dims,
-            visible_mask=vis_mask,
+            str(cand["label"]).removesuffix("+fins"),
+            np.asarray(cand["rotation_3x3"], dtype=np.float64),
+            bed_dims_mm=bed,
+            visible_mask=mask,
             quality_goal=quality_goal,
         )
-        for label, rot in raw_cands
-    ]
-    scored.sort(key=lambda c: (not c["fits_bed"], c["score"]))
-    return eff_vis, scored
+    return {**changed, "visible_mode": mode}
 
 
-def apply_orientation(mesh: trimesh.Trimesh, candidate: Dict[str, Any]) -> trimesh.Trimesh:
-    """Return a copy rotated by `candidate["rotation_3x3"]`, centered in XY, resting on Z=0."""
+def apply_orientation(
+    mesh: trimesh.Trimesh, candidate: Dict[str, Any], *, nozzle_mm: float = 0.4
+) -> trimesh.Trimesh:
+    """Return the part as it will be printed: rotated, resting on Z=0, with any breakaway fins joined."""
+    out = _rotate_to_bed(mesh, candidate)
+    if candidate.get("sacrificial_supports"):
+        mask = _compute_visible_face_mask(mesh, str(candidate.get("visible_mode") or "outside"))
+        fins = build_fins(out, mask, nozzle_mm=nozzle_mm)
+        if fins:
+            out = merge_fins(out, fins)
+    return out
+
+
+def _rotate_to_bed(mesh: trimesh.Trimesh, candidate: Dict[str, Any]) -> trimesh.Trimesh:
     rot = np.asarray(candidate["rotation_3x3"], dtype=np.float64)
     out = mesh.copy()
     tf = np.eye(4, dtype=np.float64)

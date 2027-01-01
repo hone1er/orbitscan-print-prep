@@ -1016,3 +1016,99 @@ def test_comparison_sheet_draws_solid_unmirrored_parts(tmp_path: Path) -> None:
     assert front[0, 0] > front[1, 0] and front_depth[3] > front_depth[2]
     side, side_depth = preview_renderer._project_points(pts, "side", (0, 0, 100, 100))
     assert side[2, 0] > side[3, 0] and side_depth[0] > side_depth[1]
+
+
+def _half_shell(length: float = 120.0, radius: float = 60.0, wall: float = 2.5) -> trimesh.Trimesh:
+    """An arched cover: the convex side is the outside, the concave side faces the machine."""
+    from shapely.geometry import Point, box
+
+    arch = Point(0, 0).buffer(radius, 64).difference(Point(0, 0).buffer(radius - wall, 64))
+    shell = trimesh.creation.extrude_polygon(arch.intersection(box(-radius, 0, radius, radius)), length)
+    shell.apply_transform(trimesh.transformations.rotation_matrix(1.5707963, [1, 0, 0]))
+    return shell.subdivide_to_size(12.0)
+
+
+@pytest.fixture(scope="module")
+def solved_shell() -> tuple[trimesh.Trimesh, list[dict], list[str]]:
+    """One bounded search on the arched cover, with the label of every pose it evaluated."""
+    shell, calls, real = _half_shell(), [], orientation_engine.evaluate_orientation
+
+    def _count(mesh, label, rot, **kw):
+        calls.append(label)
+        return real(mesh, label, rot, **kw)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(orientation_engine, "evaluate_orientation", _count)
+        _, cands = orientation_engine.solve_orientations(shell, nozzle_mm=0.6)
+    return shell, cands, calls
+
+
+def test_outside_detection_tells_the_exterior_from_the_cavity() -> None:
+    shell = _half_shell()
+    outside = orientation_engine.detect_outside_faces(shell)
+    centers, normals = shell.triangles_center, shell.face_normals
+    radial = (normals[:, [0, 2]] * centers[:, [0, 2]]).sum(axis=1)
+    curved = abs(normals[:, 1]) < 0.1
+    area = shell.area_faces
+    exterior, cavity = curved & (radial > 30), curved & (radial < -30)
+    assert area[exterior & outside].sum() / area[exterior].sum() > 0.97
+    assert area[cavity & outside].sum() / area[cavity].sum() < 0.03
+
+
+def test_search_is_bounded_distinct_and_keeps_the_outside_clean(solved_shell) -> None:
+    import numpy as np
+
+    _, cands, calls = solved_shell
+    limit = orientation_engine.MAX_ORIENTATIONS + 3 * orientation_engine.MAX_BRACED_TRIALS
+    assert 20 < len(calls) <= limit
+    assert any(label.startswith("tilt_") for label in calls)
+    assert cands[0]["cosmetic_support_pct"] <= orientation_engine.OUTSIDE_SUPPORT_OK_PCT
+    ups = [np.asarray(c["rotation_3x3"])[2] for c in cands[:4]]
+    for i, a in enumerate(ups):
+        for b in ups[i + 1 :]:
+            assert np.degrees(np.arccos(np.clip(a @ b, -1, 1))) >= 6.9
+
+
+def test_breakaway_fins_stabilize_a_tall_pose_without_touching_the_outside(solved_shell) -> None:
+    import numpy as np
+
+    import sacrificial_supports
+
+    shell, cands, _ = solved_shell
+    braced = next(c for c in cands if c["sacrificial_supports"])
+    assert braced["wobble_risk"] == "low" and braced["com_inside_base"] and braced["sacrificial_fins"]["count"] >= 2
+
+    alone = orientation_engine._rotate_to_bed(shell, braced)
+    printed = orientation_engine.apply_orientation(shell, braced, nozzle_mm=0.6)
+    assert printed.is_watertight and printed.body_count == 1
+    assert printed.volume > alone.volume
+    assert abs(float(printed.bounds[0, 2])) < 1e-6
+
+    outside = orientation_engine.detect_outside_faces(shell)
+    fins = sacrificial_supports.build_fins(alone, outside, nozzle_mm=0.6)
+    points = np.vstack([f.vertices for f in fins])
+    _, dist, face = trimesh.proximity.closest_point(alone, points)
+    touching = dist < 0.2
+    assert touching.any()
+    assert not outside[face[touching]].any()
+
+    plain = orientation_engine.set_sacrificial_supports(
+        shell, braced, False, printer_preset="Bambu Lab H2C", nozzle_mm=0.6
+    )
+    assert plain["sacrificial_supports"] is False and not plain["label"].endswith("+fins")
+    _, never = orientation_engine.solve_orientations(shell, allow_sacrificial=False)
+    assert not any(c["sacrificial_supports"] for c in never)
+
+
+def test_tuner_never_trades_the_outside_surface_for_less_waste() -> None:
+    base = {"fits_bed": True, "height_to_base_ratio": 0.3, "label": "flat"}
+    cands = [
+        {**base, "support_waste_pct": 66.0, "cosmetic_support_pct": 0.5},
+        {**base, "support_waste_pct": 40.0, "cosmetic_support_pct": 57.0, "label": "flipped"},
+    ]
+    settings = {"brim_mm": 5, "brim_type": "outer_only", "support_type": "tree_slim", "walls": 4}
+    sim = {"checks": [{"id": "support_waste", "status": "FAIL"}]}
+    assert slicer_advisor.tune_settings_from_simulation(settings, sim, cands, 0)[0] == 0
+    cands[1]["cosmetic_support_pct"] = 0.4
+    assert slicer_advisor.tune_settings_from_simulation(settings, sim, cands, 0)[0] == 1
+    assert slicer_advisor.tune_settings_from_simulation(settings, sim, cands, 0, orientation_chosen=True)[0] == 0
