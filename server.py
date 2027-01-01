@@ -742,7 +742,7 @@ async def run_job(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
     # The project's name makes the downloaded file easy to recognise; a bare file name is the fallback.
     raw_stem = str(payload.get("session_name") or "") or source_mesh_path.stem.replace("input_", "")
     raw_stem = unicodedata.normalize("NFKD", raw_stem).encode("ascii", "ignore").decode("ascii")
-    stem = re.sub(r"[^A-Za-z0-9-]+", "_", raw_stem).strip("_")[:60] or "part"
+    stem = re.sub(r"[^A-Za-z0-9-]+", "_", raw_stem).strip("_-")[:60].rstrip("_-") or "part"
     studio_advisor = payload.get("studio_advisor") if isinstance(payload.get("studio_advisor"), dict) else None
     reference_photos = payload.get("reference_photos") if isinstance(payload.get("reference_photos"), list) else None
     printer_context = payload.get("printer_context") if isinstance(payload.get("printer_context"), dict) else None

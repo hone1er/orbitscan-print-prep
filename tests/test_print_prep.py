@@ -1148,7 +1148,7 @@ def test_print_file_lists_its_own_settings_and_survives_a_restart(tmp_path: Path
     mesh = _mesh_to_b64_stl(trimesh.creation.box(extents=(60.0, 40.0, 20.0)))
     with TestClient(server.app) as client:
         job_id = client.post("/run", json={
-            "session_name": "Horn cover / left", "stl_filename": "rebuilt_cad_mm.stl", "stl_base64": mesh,
+            "session_name": "-Horn cover / left-", "stl_filename": "rebuilt_cad_mm.stl", "stl_base64": mesh,
             "studio_advisor": {"endpoint": "http://127.0.0.1:1/x", "token": "one-time-pass"},
             "fields": {"printer_preset": "Bambu Lab A1 (256x256)", "nozzle_mm": "0.6", "agent_mode": "deterministic_only"},
         }).json()["job_id"]
@@ -1174,6 +1174,16 @@ def test_print_file_lists_its_own_settings_and_survives_a_restart(tmp_path: Path
         assert client.get(f"/jobs/{job_id}").json()["status"] == "completed"
         assert client.get(f"/jobs/{job_id}/artifacts/{name}").status_code == 200
         assert client.get("/jobs/prep_busy").json()["status"] == "failed"
+
+
+def test_unreadable_settings_do_not_fail_the_job(tmp_path: Path) -> None:
+    import bambu_3mf_exporter as exporter
+
+    path = tmp_path / "part.3mf"
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("3D/3dmodel.model", "<model/>")
+    shown = exporter.describe_slicer_file(path, {"embedded_project_settings": True, "slicer": "Bambu Studio"})
+    assert shown["settings_embedded"] is False and shown["settings"] == []
 
 
 def test_generic_printer_is_never_written_as_a_bambu_lab_one(tmp_path: Path) -> None:

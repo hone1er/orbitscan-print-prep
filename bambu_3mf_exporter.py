@@ -612,8 +612,13 @@ def _first(value: Any) -> str:
 
 def describe_slicer_file(path: Path, export_meta: Dict[str, Any]) -> Dict[str, Any]:
     """List the settings found inside the finished `.3mf`, so the person sees what their slicer will load."""
-    with zipfile.ZipFile(path) as zf:
-        cfg = json.loads(zf.read("Metadata/project_settings.config"))
+    try:
+        with zipfile.ZipFile(path) as zf:
+            cfg = json.loads(zf.read("Metadata/project_settings.config"))
+        float(_first(cfg["layer_height"]))
+    except (KeyError, TypeError, ValueError, zipfile.BadZipFile):
+        # A file without readable settings is still a usable part, so the job goes on and says so.
+        return {"settings_embedded": False, "opens_in": "your slicer", "settings": []}
 
     def val(key: str) -> str:
         return _first(cfg.get(key))
