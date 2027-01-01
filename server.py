@@ -117,6 +117,8 @@ def _build_summary_text(
     if agent_info.get("used"):
         sk = f" w/ {agent_info['skill_used']}" if agent_info.get("skill_used") else ""
         lines.append(f"AI Advisor: applied refinements via {agent_info.get('provider')}{sk}.")
+    elif agent_info.get("via") != "none" and agent_info.get("reason"):
+        lines.append(f"[NOTE] No AI advice in this plan, only the automatic rules: {agent_info['reason']}")
     if settings.get("extra_support_notes"):
         lines.append(f"Extra Support Notes: {settings['extra_support_notes']}")
     fins = orientation.get("sacrificial_fins")

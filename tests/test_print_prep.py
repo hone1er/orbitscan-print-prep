@@ -1129,3 +1129,14 @@ def test_one_question_per_spool_slot() -> None:
     assert server._asks_about_same_slot("Is the A4 spool PETG, or should I use A3?", asked)
     assert not server._asks_about_same_slot("Is A2 dry enough?", asked)
     assert not server._asks_about_same_slot("Should the vents face up?", asked)
+
+
+def test_summary_says_when_the_advisor_could_not_be_reached() -> None:
+    orientation = {"label": "up", "wobble_risk": "low", "cosmetic_support_pct": 0.0}
+    settings = {"material": "PETG", "layer_height_mm": 0.24, "walls": 4, "infill_pct": 20, "infill_pattern": "gyroid",
+                "support_type": "none", "brim_mm": 0}
+    sim = {"verdict": "PASS", "effective_height_to_base": 0.3, "support_waste_pct": 0.0, "estimated_total_grams": 1.0,
+           "estimated_print_time_min": 1.0, "issues": []}
+    down = {"used": False, "via": "studio_proxy", "reason": "Studio AI advisor proxy unavailable (HTTPStatusError)."}
+    assert "No AI advice" in server._build_summary_text(orientation, settings, sim, down)
+    assert "No AI advice" not in server._build_summary_text(orientation, settings, sim, {"used": False, "via": "none", "reason": "x"})
