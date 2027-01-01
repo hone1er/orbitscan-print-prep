@@ -26,7 +26,10 @@ from orientation_engine import (
     _compute_visible_face_mask,
     apply_orientation,
     evaluate_custom_euler_orientation,
+    needs_stabilisers,
     parse_bed_dims,
+    put_smoothest_forward,
+    rank_sliced_poses,
     set_sacrificial_supports,
     solve_orientations,
 )
@@ -38,6 +41,7 @@ from print_simulator import (
     simulate_with_local_slicer_cli,
 )
 from slicer_advisor import recommend_slicer_settings, tune_settings_from_simulation
+from support_materials import apply_release_support, cheaper_base, plan_release_support, releases, tray_family
 
 HERE = Path(__file__).resolve().parent
 MANIFEST_PATH = HERE / "manifest.json"
@@ -151,8 +155,13 @@ def _build_summary_text(
             f"cosmetic support={orientation['cosmetic_support_pct']:.1f}%, "
             f"support waste={sim_report['support_waste_pct']:.1f}%, "
             f"est={sim_report['estimated_total_grams']:.1f}g / {sim_report['estimated_print_time_min']:.0f} min"
+            + (f" / about ${sim_report['estimated_cost']:.2f} of filament" if sim_report.get("estimated_cost") else "")
         ),
     ]
+    release = settings.get("release_support")
+    if release:
+        body = release["material"] if release["base"] == "release" else settings["material"]
+        lines.append(f"Supports: {release['material']} where they touch the part, {body} for the rest. They peel off by hand.")
     if agent_info.get("used"):
         sk = f" w/ {agent_info['skill_used']}" if agent_info.get("skill_used") else ""
         lines.append(f"AI Advisor: applied refinements via {agent_info.get('provider')}{sk}.")
@@ -162,8 +171,9 @@ def _build_summary_text(
         lines.append(f"Extra Support Notes: {settings['extra_support_notes']}")
     fins = orientation.get("sacrificial_fins")
     if fins:
+        kind = "Stabilisers" if orientation.get("sturdy_fins") else "Breakaway fins"
         lines.append(
-            f"Breakaway fins: {fins['count']} added to the print file on hidden faces ({fins['volume_cm3']} cm³). "
+            f"{kind}: {fins['count']} added to the print file on hidden faces ({fins['volume_cm3']} cm³). "
             "Snap them off after printing; your CAD model is unchanged."
         )
     for issue in sim_report.get("issues", [])[:4]:
@@ -218,6 +228,7 @@ async def _run_optimization_pipeline(
         if progress_cb is not None:
             progress_cb(stage, msg)
 
+    jdir.mkdir(parents=True, exist_ok=True)
     printer_preset = str(fields.get("printer_preset") or "Bambu Lab H2D / H2C (325x320)")
     pf = dict(part_filament) if isinstance(part_filament, dict) else {}
     material = str(pf.get("material") or fields.get("material") or "PETG").upper()
@@ -227,6 +238,12 @@ async def _run_optimization_pipeline(
     nozzle_req = fields.get("nozzle_mm") if fields.get("nozzle_mm") not in (None, "") else "0.4"
     nozzle_locked = str(nozzle_req).strip().lower() != "auto"
     fin_nozzle = float(nozzle_req) if nozzle_locked else 0.4
+    release, release_note = plan_release_support(
+        fields.get("support_material"),
+        pf,
+        printer_context,
+        slot=str(fields.get("support_filament_slot") or ""),
+    )
     allow_sacrificial = str(fields.get("sacrificial_supports") or "auto").strip().lower() != "never"
     raw_agent_mode = str(fields.get("agent_mode") or "").strip().lower()
     if not raw_agent_mode:
@@ -252,25 +269,61 @@ async def _run_optimization_pipeline(
         quality_goal=quality_goal,
         allow_sacrificial=allow_sacrificial,
         nozzle_mm=fin_nozzle,
+        release_support=bool(release),
     )
     if not candidates:
         raise ValueError("Could not generate orientation candidates for mesh")
 
+    def _settings_for(cand: Dict[str, Any], nozzle: Any = nozzle_req) -> Dict[str, Any]:
+        return recommend_slicer_settings(
+            cand,
+            material=material,
+            quality_goal=quality_goal,
+            nozzle_mm=nozzle,
+            notes=install_notes,
+            part_filament=pf,
+            release=release,
+        )
+
     chosen_idx = 0
     orientation_chosen = False
-    settings = recommend_slicer_settings(
-        candidates[chosen_idx],
-        material=material,
-        quality_goal=quality_goal,
-        nozzle_mm=nozzle_req,
-        notes=install_notes,
-        part_filament=pf,
-    )
+    candidates = put_smoothest_forward(candidates, SLICED_CANDIDATES)
 
     preview_name = f"{stem}_orientation_preview.png"
     preview_path = _safe_within(jdir, jdir / preview_name)
     comparison_name = f"{stem}_orientation_comparison.png"
     comparison_path = _safe_within(jdir, jdir / comparison_name)
+
+    # Measure the leading poses first: real time and cost decide between poses that look equally good.
+    top = candidates[:4]
+    cand_sims: List[Dict[str, Any]] = []
+    cand_settings: List[Dict[str, Any]] = []
+    slices: Dict[int, tuple] = {}
+    if do_simulate or raw_agent_mode != "deterministic_only":
+        for ci, cand in enumerate(top):
+            cand_mesh = await asyncio.to_thread(apply_orientation, mesh, cand, nozzle_mm=fin_nozzle)
+            cand_settings.append(_settings_for(cand))
+            cand_sims.append(await asyncio.to_thread(
+                simulate_print_geometry,
+                cand_mesh,
+                cand,
+                cand_settings[ci],
+                printer_context=printer_context,
+                part_filament=pf,
+            ))
+            if do_simulate and ci < SLICED_CANDIDATES:
+                cand_stl = _safe_within(jdir, jdir / f"candidate_{ci}.stl")
+                await asyncio.to_thread(cand_mesh.export, str(cand_stl))
+                slices[ci] = (cand_stl, cand_settings[ci], cand_sims[ci])
+    if slices:
+        _report("Slicing the leading orientations", "Measuring real filament, time, and cost for each pose...")
+        await _measure_candidates(slices, jdir, printer_preset, pf, printer_context)
+        if any(sim.get("estimate_source") == "slicer" for sim in cand_sims):
+            measured = len(slices)
+            order = rank_sliced_poses(top[:measured], cand_sims[:measured], quality_goal) + list(range(measured, len(top)))
+            cand_sims = [cand_sims[i] for i in order]
+            candidates = [*(top[i] for i in order), *candidates[len(top):]]
+    settings = _settings_for(candidates[0])
     try:
         await asyncio.to_thread(render_orientation_comparison_sheet, mesh, candidates[:4], comparison_path, nozzle_mm=fin_nozzle)
     except Exception:
@@ -289,42 +342,11 @@ async def _run_optimization_pipeline(
     if raw_agent_mode in ("inherit_studio", "custom_override"):
         _report("Consulting AI advisor", "Comparing top orientations & requesting slicer tuning advice...")
         candidate_sims: List[Dict[str, Any]] = []
-        cand_sims: List[Dict[str, Any]] = []
-        slices: Dict[int, tuple] = {}
-        pre_sim: Dict[str, Any] = {}
-        for ci, cand in enumerate(candidates[:4]):
-            cand_mesh = await asyncio.to_thread(apply_orientation, mesh, cand, nozzle_mm=fin_nozzle)
-            cand_settings = recommend_slicer_settings(
-                cand,
-                material=material,
-                quality_goal=quality_goal,
-                nozzle_mm=nozzle_req,
-                notes=install_notes,
-                part_filament=pf,
-            )
-            csim = await asyncio.to_thread(
-                simulate_print_geometry,
-                cand_mesh,
-                cand,
-                cand_settings,
-                printer_context=printer_context,
-                part_filament=pf,
-            )
-            if do_simulate and ci < SLICED_CANDIDATES:
-                cand_stl = _safe_within(jdir, jdir / f"candidate_{ci}.stl")
-                await asyncio.to_thread(cand_mesh.export, str(cand_stl))
-                slices[ci] = (cand_stl, cand_settings, csim)
-            if ci == 0:
-                pre_sim = csim
-                try:
-                    await asyncio.to_thread(render_orientation_preview, cand_mesh, cand, cand_settings, pre_sim, preview_path)
-                except Exception:
-                    pass
-            cand_sims.append(csim)
-
-        if slices:
-            _report("Slicing the leading orientations", "Measuring real filament and time for each pose...")
-            await _measure_candidates(slices, jdir, printer_preset, pf, printer_context)
+        try:
+            lead_mesh = await asyncio.to_thread(apply_orientation, mesh, candidates[0], nozzle_mm=fin_nozzle)
+            await asyncio.to_thread(render_orientation_preview, lead_mesh, candidates[0], settings, cand_sims[0], preview_path)
+        except Exception:
+            pass
         for ci, (cand, csim) in enumerate(zip(candidates, cand_sims)):
             candidate_sims.append({
                 "index": ci,
@@ -334,8 +356,11 @@ async def _run_optimization_pipeline(
                 "support_waste_pct": csim["support_waste_pct"],
                 "estimated_total_grams": csim["estimated_total_grams"],
                 "estimated_print_time_min": csim["estimated_print_time_min"],
+                "estimated_cost": csim.get("estimated_cost"),
                 "estimate_source": csim.get("estimate_source", "geometry"),
                 "outside_support_pct": cand["cosmetic_support_pct"],
+                "layer_step_pct": cand["layer_step_pct"],
+                "stabiliser_safety": cand.get("rocking_safety") if cand.get("sturdy_fins") else None,
                 "sacrificial_fins": cand.get("sacrificial_fins"),
                 "issues": csim["issues"],
             })
@@ -352,7 +377,7 @@ async def _run_optimization_pipeline(
             comparison_image_path=comparison_path if comparison_path.is_file() else None,
             reference_photos=reference_photos,
             part_filament=pf,
-            pre_simulation=pre_sim,
+            pre_simulation=cand_sims[0],
             candidate_simulations=candidate_sims,
             nozzle_locked=nozzle_locked,
             printer_context=printer_context,
@@ -368,6 +393,7 @@ async def _run_optimization_pipeline(
                 quality_goal=quality_goal,
                 allow_sacrificial=allow_sacrificial,
                 nozzle_mm=fin_nozzle,
+                release_support=bool(release),
             )
         eff_nozzle_for_recalc = nozzle_req if nozzle_locked else ov.get("nozzle_mm", nozzle_req)
         if "rotation_deg" in ov:
@@ -380,28 +406,27 @@ async def _run_optimization_pipeline(
                 bed_dims_mm=bed_dims,
                 visible_mask=vis_mask,
                 quality_goal=quality_goal,
+                release_support=bool(release),
             )
+            if allow_sacrificial and needs_stabilisers(custom_cand):
+                custom_cand = await asyncio.to_thread(
+                    set_sacrificial_supports,
+                    mesh,
+                    {**custom_cand, "visible_mode": eff_vis},
+                    True,
+                    printer_preset=printer_preset,
+                    quality_goal=quality_goal,
+                    nozzle_mm=fin_nozzle,
+                )
             candidates.append(custom_cand)
             chosen_idx = len(candidates) - 1
-            settings = recommend_slicer_settings(
-                candidates[chosen_idx],
-                material=material,
-                quality_goal=quality_goal,
-                nozzle_mm=eff_nozzle_for_recalc,
-                notes=install_notes,
-                part_filament=pf,
-            )
+            settings = _settings_for(candidates[chosen_idx], eff_nozzle_for_recalc)
         elif "candidate_index" in ov and ov["candidate_index"] < len(candidates):
             chosen_idx = int(ov["candidate_index"])
-            settings = recommend_slicer_settings(
-                candidates[chosen_idx],
-                material=material,
-                quality_goal=quality_goal,
-                nozzle_mm=eff_nozzle_for_recalc,
-                notes=install_notes,
-                part_filament=pf,
-            )
-        if isinstance(ov.get("sacrificial_supports"), bool) and allow_sacrificial:
+            settings = _settings_for(candidates[chosen_idx], eff_nozzle_for_recalc)
+        # Stabilisers on a tall easy-release pose are a safety measure, so advice cannot remove them.
+        keep_fins = bool(candidates[chosen_idx].get("sturdy_fins")) and ov.get("sacrificial_supports") is False
+        if isinstance(ov.get("sacrificial_supports"), bool) and allow_sacrificial and not keep_fins:
             candidates[chosen_idx] = await asyncio.to_thread(
                 set_sacrificial_supports,
                 mesh,
@@ -439,8 +464,9 @@ async def _run_optimization_pipeline(
             settings["brim_type"] = "no_brim"
         elif settings.get("brim_type") not in ("outer_only", "outer_and_inner"):
             settings["brim_type"] = "outer_only"
+        settings = apply_release_support(settings, release)
 
-    tuning_log: List[str] = []
+    tuning_log: List[str] = [release_note] if release_note else []
     _report("Simulating printability", "Running geometric layer simulation...")
     oriented_mesh = await asyncio.to_thread(apply_orientation, mesh, candidates[chosen_idx], nozzle_mm=fin_nozzle)
     sim_report: Dict[str, Any]
@@ -469,7 +495,7 @@ async def _run_optimization_pipeline(
                 break
             tuning_log.extend(actions)
             chosen_idx = next_idx
-            settings = next_settings
+            settings = apply_release_support(next_settings, release)
             oriented_mesh = await asyncio.to_thread(apply_orientation, mesh, candidates[chosen_idx], nozzle_mm=fin_nozzle)
             sim_report = await asyncio.to_thread(
                 simulate_print_geometry,
@@ -503,14 +529,41 @@ async def _run_optimization_pipeline(
 
     if do_simulate:
         _report("Slicer CLI dry-run", "Checking sliceability with local slicer CLI...")
-        slicer_cli_check = await asyncio.to_thread(
-            simulate_with_local_slicer_cli,
-            stl_path,
-            jdir,
-            settings=settings,
-            printer_preset=printer_preset,
-            part_filament=pf,
-        )
+        def _slice(with_settings: Dict[str, Any]) -> Any:
+            return asyncio.to_thread(
+                simulate_with_local_slicer_cli,
+                stl_path,
+                jdir,
+                settings=with_settings,
+                printer_preset=printer_preset,
+                part_filament=pf,
+            )
+
+        slicer_cli_check = await _slice(settings)
+        active = settings.get("release_support")
+        if active and slicer_cli_check.get("ran") and not slicer_cli_check.get("ok"):
+            plain = apply_release_support(_settings_for(candidates[chosen_idx], settings["nozzle_mm"]), None)
+            retry = await _slice(plain)
+            if retry.get("ok"):
+                reason = str(slicer_cli_check.get("reason") or "no reason given")[:160]
+                release, settings, slicer_cli_check = None, plain, retry
+                release_note = f"The slicer could not prepare this part with two materials ({reason}), so it prints in one."
+                tuning_log.append(release_note)
+        elif active and active["family"] in ("PLA", "PETG"):
+            price = slicer_cli_check.get("filament_cost_per_kg") or [0, 0]
+            if price[1] < price[0]:
+                alt_settings = {**settings, "release_support": {**active, "base": "release"}}
+                alt = await _slice(alt_settings)
+                if alt.get("cost") and slicer_cli_check.get("cost"):
+                    saving = slicer_cli_check["cost"] - alt["cost"]
+                    hours = (alt["prediction_min"] - slicer_cli_check["prediction_min"]) / 60.0
+                    body = material
+                    if cheaper_base(slicer_cli_check, alt) == "release":
+                        settings, slicer_cli_check, body = alt_settings, alt, active["material"]
+                    tuning_log.append(
+                        f"Support body in {body}. A {active['material']} body would cost ${abs(saving):.2f} "
+                        f"{'less' if saving > 0 else 'more'} and take {abs(hours):.1f} h {'longer' if hours > 0 else 'less'}."
+                    )
     else:
         slicer_cli_check = {"ran": False}
     sim_report["slicer_cli_check"] = slicer_cli_check
@@ -593,6 +646,9 @@ async def _run_optimization_pipeline(
             open_questions.append(sim_q)
     should_pause = bool(open_questions)
     summary_text = _build_summary_text(chosen, settings, sim_report, agent_info)
+    if release_note:
+        summary_text += f"\n[NOTE] {release_note}"
+    used_release = settings.get("release_support") or {}
 
     outputs = {
         "oriented_model": stl_name,
@@ -613,6 +669,12 @@ async def _run_optimization_pipeline(
         "infill_pattern": str(settings["infill_pattern"]),
         "support_type": str(settings["support_type"]),
         "extra_support_notes": str(settings.get("extra_support_notes") or ""),
+        "support_interface_material": str(used_release.get("material") or ""),
+        "support_base_material": str(used_release["material"] if used_release.get("base") == "release" else settings["material"]),
+        "support_filament_slot": str(used_release.get("slot") or ""),
+        "two_materials": "yes" if used_release else "no",
+        "estimated_cost": str(sim_report.get("estimated_cost") or ""),
+        "layer_step_pct": float(chosen["layer_step_pct"]),
         "sacrificial_fins": str((chosen.get("sacrificial_fins") or {}).get("count") or 0),
         "brim_type": str(settings.get("brim_type") or ("outer_only" if int(settings.get("brim_mm") or 0) > 0 else "no_brim")),
         "brim_mm": str(settings["brim_mm"]),
@@ -901,6 +963,34 @@ def _nozzle_from_reply(msg: str) -> str:
     return ""
 
 
+_ONE_MATERIAL_RE = re.compile(r"\b(?:one|single|same|1)[ -]material\b|\bno second material\b", re.I)
+_SUPPORT_WORD_RE = re.compile(r"\b(?:support|supports|interface|contact layers)\b", re.I)
+
+
+def _slot_named_in(msg: str, slot: Dict[str, Any]) -> bool:
+    key, label = str(slot.get("slot_key") or "").strip(), str(slot.get("slot_label") or "").strip()
+    return bool(key and key.lower() in msg.lower()) or bool(label and re.search(rf"\b{re.escape(label)}\b", msg, re.I))
+
+
+def _support_slot_from_reply(msg: str, job: Dict[str, Any], pctx: Dict[str, Any]) -> str:
+    """Slot the reply gives for the support contact layers, or empty when it means the part's own spool."""
+    release, _ = plan_release_support(
+        (job.get("_fields") or {}).get("support_material"), job.get("_part_filament") or {}, pctx
+    )
+    if release is None:
+        return ""
+    part_family = tray_family(job.get("_part_filament") or {})
+    for tray in pctx.get("synced_filaments") or []:
+        # The spool's own material says which job it is for.
+        if isinstance(tray, dict) and _slot_named_in(msg, tray) and releases(tray_family(tray), part_family):
+            return str(tray.get("slot_key") or "")
+    if not release["loaded"] or _SUPPORT_WORD_RE.search(msg):
+        for slot in pctx.get("unidentified_slots") or []:
+            if isinstance(slot, dict) and _slot_named_in(msg, slot):
+                return str(slot.get("slot_key") or "")
+    return ""
+
+
 _SLOT_LABEL_RE = re.compile(r"\b(?:[A-H][1-4]|HT\d)\b")
 
 
@@ -954,16 +1044,19 @@ async def reply_job(job_id: str, payload: Dict[str, Any] = Body(...)) -> Dict[st
     if nozzle_reply:
         reply_fields["nozzle_mm"] = nozzle_reply
 
+    if _ONE_MATERIAL_RE.search(msg):
+        reply_fields["support_material"] = "off"
+    support_slot = _support_slot_from_reply(msg, {**job, "_fields": reply_fields}, pctx) if pctx else ""
+    if support_slot:
+        reply_fields["support_filament_slot"] = support_slot
+
     if pctx and isinstance(pctx.get("synced_filaments"), list):
-        msg_low = msg.lower()
         for tray in pctx["synced_filaments"]:
             if not isinstance(tray, dict):
                 continue
             s_key = str(tray.get("slot_key") or "").strip()
             s_lbl = str(tray.get("slot_label") or "").strip()
-            if (s_key and s_key.lower() in msg_low) or (
-                s_lbl and re.search(rf"\b{re.escape(s_lbl)}\b", msg, re.I)
-            ):
+            if s_key != support_slot and _slot_named_in(msg, tray):
                 reply_pf.update({
                     "filament_slot": s_key,
                     "slot_label": s_lbl,

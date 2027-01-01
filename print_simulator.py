@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -12,10 +13,13 @@ import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 import trimesh
+
+from orientation_engine import needs_stabilisers
+from support_materials import release_spool_questions
 
 # Fixed allowlist of local slicer binaries (never accept arbitrary paths over HTTP)
 _SLICER_SPECS: Tuple[Dict[str, Any], ...] = (
@@ -184,6 +188,7 @@ def printer_readiness_questions(
     printer_context: Dict[str, Any],
     part_filament: Optional[Dict[str, Any]],
     needed_grams: float,
+    release_grams: float = 20.0,
 ) -> List[str]:
     """Ask about anything the printer reports that conflicts with the planned filament or nozzle."""
     questions: List[str] = []
@@ -263,6 +268,10 @@ def printer_readiness_questions(
                     )
                     questions.append(q)
 
+    release = settings.get("release_support")
+    if release:
+        questions.extend(release_spool_questions(release, printer_context, release_grams, material))
+
     if synced_nozs:
         installed_dias = sorted({
             round(float(n["diameter_mm"]), 2)
@@ -291,6 +300,24 @@ def _readiness_check(questions: List[str], printer_context: Dict[str, Any]) -> D
     }
 
 
+def _use_measured_support_share(sim_report: Dict[str, Any], slicer_check: Dict[str, Any]) -> None:
+    """Replace the support check guessed from the shape, which is often far too high for tall poses."""
+    share, tower = slicer_check["support_share_pct"], slicer_check.get("tower_share_pct") or 0.0
+    status = "FAIL" if share > 70.0 else ("WARN" if share > 50.0 else "PASS")
+    detail = f"Supports use {share:.0f}% of the filament, measured by the slicer"
+    detail += f", and the prime tower {tower:.0f}%." if tower >= 1.0 else "."
+    sim_report["support_waste_pct"] = share
+    label = "Support Efficiency"
+    sim_report["checks"] = [
+        {**c, "status": status, "detail": detail} if c.get("id") == "support_waste" else c for c in sim_report.get("checks", [])
+    ]
+    sim_report["issues"] = [i for i in sim_report.get("issues", []) if label not in i]
+    if status != "PASS":
+        sim_report["issues"].append(f"[{status}] {label}: {detail}")
+    statuses = [c["status"] for c in sim_report["checks"]]
+    sim_report["verdict"] = next((v for v in ("FAIL", "WARN") if v in statuses), "PASS")
+
+
 def apply_slicer_estimate(
     sim_report: Dict[str, Any],
     slicer_check: Dict[str, Any],
@@ -304,11 +331,17 @@ def apply_slicer_estimate(
     sim_report["estimated_total_grams"] = slicer_check["weight_g"]
     if slicer_check.get("prediction_min"):
         sim_report["estimated_print_time_min"] = slicer_check["prediction_min"]
+    sim_report["estimated_cost"] = slicer_check.get("cost")
     sim_report["estimate_source"] = "slicer"
+    if slicer_check.get("support_share_pct") is not None:
+        _use_measured_support_share(sim_report, slicer_check)
     if not printer_context:
         return
-    questions = printer_readiness_questions(settings, printer_context, part_filament, slicer_check["weight_g"])
-    sim_report["decision_questions"] = questions
+    grams = slicer_check.get("filament_grams") or [slicer_check["weight_g"]]
+    questions = printer_readiness_questions(
+        settings, printer_context, part_filament, grams[0], *(grams[1:2] if settings.get("release_support") else [])
+    )
+    sim_report["decision_questions"] = questions + list(sim_report.get("pose_questions") or [])
     check = _readiness_check(questions, printer_context)
     sim_report["checks"] = [c for c in sim_report.get("checks", []) if c.get("id") != check["id"]] + [check]
     sim_report["issues"] = [i for i in sim_report.get("issues", []) if check["label"] not in i]
@@ -318,15 +351,47 @@ def apply_slicer_estimate(
             sim_report["verdict"] = "WARN"
 
 
-def _read_slice_estimate(path_3mf: Path) -> Dict[str, float]:
-    """Read filament weight and print time from a sliced `.gcode.3mf`."""
-    out: Dict[str, float] = {}
+_EXTRUDE_RE = re.compile(rb" E(\d*\.?\d+)")
+
+
+def _feature_shares(gcode: Iterable[bytes]) -> Dict[str, float]:
+    """Share of the extruded filament that went into supports and into the prime tower, in percent."""
+    used = {"support": 0.0, "tower": 0.0, "part": 0.0}
+    kind = "part"
+    for line in gcode:
+        if line.startswith(b"; FEATURE:"):
+            name = line[10:].strip()
+            kind = "support" if name.startswith(b"Support") else ("tower" if name == b"Prime tower" else "part")
+        elif line.startswith((b"G1 ", b"G2 ", b"G3 ")):
+            match = _EXTRUDE_RE.search(line)
+            if match:
+                used[kind] += float(match.group(1))
+    total = sum(used.values())
+    if total <= 0:
+        return {}
+    return {
+        "support_share_pct": round(used["support"] / total * 100.0, 1),
+        "tower_share_pct": round(used["tower"] / total * 100.0, 1),
+    }
+
+
+def _read_slice_estimate(path_3mf: Path, cost_per_kg: Sequence[float] = ()) -> Dict[str, Any]:
+    """Read filament weight, print time, and cost from a sliced `.gcode.3mf`."""
+    out: Dict[str, Any] = {}
     try:
         with zipfile.ZipFile(path_3mf) as zf:
             root = ET.fromstring(zf.read("Metadata/slice_info.config"))
+            gcode = next((n for n in zf.namelist() if n.endswith(".gcode")), None)
+            if gcode:
+                with zf.open(gcode) as lines:
+                    out.update(_feature_shares(lines))
         meta = {e.get("key"): e.get("value") for e in root.findall(".//plate/metadata")}
         out["weight_g"] = round(float(meta["weight"]), 1)
         out["prediction_min"] = round(float(meta["prediction"]) / 60.0, 1)
+        used = {int(e.get("id")): float(e.get("used_g")) for e in root.findall(".//plate/filament")}
+        out["filament_grams"] = [round(used.get(i + 1, 0.0), 1) for i in range(max(used, default=1))]
+        if cost_per_kg and all(c > 0 for c in cost_per_kg):
+            out["cost"] = round(sum(used.get(i + 1, 0.0) * c / 1000.0 for i, c in enumerate(cost_per_kg)), 2)
     except (KeyError, TypeError, ValueError, OSError, zipfile.BadZipFile, ET.ParseError):
         pass
     return out
@@ -467,10 +532,13 @@ def simulate_print_geometry(
     _add_check("support_waste", "Support Efficiency", w_status, w_detail)
 
     # 5. Cosmetic surface exposure
-    if cos_pct > 20.0:
+    # Contact layers in a release material peel off cleanly, so a little more of the outside may use them.
+    release = settings.get("release_support")
+    cos_warn, cos_fail = (12.0, 30.0) if release else (5.0, 20.0)
+    if cos_pct > cos_fail:
         c_status = "FAIL"
         c_detail = f"{cos_pct:.1f}% of visible cosmetic area touches supports."
-    elif cos_pct > 5.0:
+    elif cos_pct > cos_warn:
         c_status = "WARN"
         c_detail = f"{cos_pct:.1f}% of visible cosmetic area touches supports; use fine tree interface."
     else:
@@ -552,10 +620,33 @@ def simulate_print_geometry(
 
     # 10. Printer hardware & consumables readiness (filament slot, material, remaining %, installed nozzle)
     decision_questions: List[str] = []
+    pose_questions: List[str] = []
+    if release and (orientation.get("sturdy_fins") or needs_stabilisers(orientation)):
+        fins = orientation.get("sacrificial_fins")
+        if fins and orientation.get("sturdy_fins"):
+            _add_check(
+                "stabilisers",
+                "Stabilisers",
+                "PASS",
+                f"{fins['count']} {material} stabilisers hold the part {orientation['rocking_safety']:.0f}x over the assumed rocking, even if the {release['material']} contact layers let go.",
+            )
+        else:
+            _add_check(
+                "stabilisers",
+                "Stabilisers",
+                "WARN",
+                f"Only the {release['material']} contact layers hold this tall pose, and no {material} stabiliser is in place.",
+            )
+            pose_questions.append(
+                f"This tall pose rests on {release['material']} contact layers that can let go if the printer shakes, and it has no {material} stabiliser. "
+                "Reply 'one material' for supports that grip, describe another pose, or reply 'approve' to print it anyway."
+            )
     if printer_context:
         decision_questions = printer_readiness_questions(settings, printer_context, part_filament, total_grams)
         readiness = _readiness_check(decision_questions, printer_context)
         _add_check(readiness["id"], readiness["label"], readiness["status"], readiness["detail"])
+
+    decision_questions = decision_questions + pose_questions
 
     statuses = [c["status"] for c in checks]
     if "FAIL" in statuses:
@@ -582,6 +673,7 @@ def simulate_print_geometry(
         "checks": checks,
         "issues": issues,
         "decision_questions": decision_questions,
+        "pose_questions": pose_questions,
         "layer_samples": slabs[:: max(1, len(slabs) // 16)],
     }
 
@@ -623,7 +715,7 @@ def simulate_with_local_slicer_cli(
             "--arrange", "1",
             "--ensure-on-bed",
             "--load-settings", f"{prof['machine_json']};{prof['process_json']}",
-            "--load-filaments", str(prof["filament_json"]),
+            "--load-filaments", prof["filament_arg"],
             "--slice", "0",
             "--outputdir", str(tdir),
             "--export-3mf", "dryrun.gcode.3mf",
@@ -645,7 +737,8 @@ def simulate_with_local_slicer_cli(
                     "slicer": prof["slicer_name"],
                     "sliced_bytes": out_3mf.stat().st_size,
                     "ok": True,
-                    **_read_slice_estimate(out_3mf),
+                    "filament_cost_per_kg": prof["filament_cost_per_kg"],
+                    **_read_slice_estimate(out_3mf, prof["filament_cost_per_kg"]),
                 }
             return {
                 "ran": True,

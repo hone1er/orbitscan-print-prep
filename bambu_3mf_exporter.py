@@ -28,6 +28,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import trimesh
 
+from support_materials import ZERO_GAP, release_process_settings
+
 _logger = logging.getLogger(__name__)
 _BAMBU_PREFS_CONFIGURED = False
 _HEX_RGB_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
@@ -79,22 +81,45 @@ def prepare_bambu_cli_profiles(
     if not (mach_leaf and proc_leaf and fil_leaf):
         return None
 
+    release = active_release(settings)
+    rel_leaf = None
+    if release:
+        rel_leaf = _pick_filament_profile(bbl_root, tags, _profile_material(release), release, nozzle_s=nozzle_s)
+        if rel_leaf is None:
+            return None
+
     mach_flat = _flatten_bbl_profile(mach_leaf, bbl_root / "machine")
     base_mach_bed = mach_flat.get("curr_bed_type")
     _seed_multi_extruder_nozzles(mach_flat)
     base_proc_flat = _flatten_bbl_profile(proc_leaf, bbl_root / "process")
     proc_flat = dict(base_proc_flat)
     fil_flat = _flatten_bbl_profile(fil_leaf, bbl_root / "filament")
-    proc_overrides = build_process_overrides(base_proc_flat, settings)
+    rel_flat = _flatten_bbl_profile(rel_leaf, bbl_root / "filament") if rel_leaf else {}
+    pair: Dict[str, str] = {}
+    if release:
+        pair = release_process_settings(
+            bbl_root,
+            printer_model=model_name,
+            part=(_first(fil_flat.get("filament_type")), str(fil_flat.get("name") or "")),
+            support=(_first(rel_flat.get("filament_type")), str(rel_flat.get("name") or "")),
+        )
+        pair.update(_shared_tower_position(mach_flat))
+    proc_overrides = build_process_overrides(base_proc_flat, settings, pair=pair)
     proc_flat.update(proc_overrides)
     mach_diff_keys: List[str] = []
-    if material not in ("PLA", "PVA"):
+    if release or material not in ("PLA", "PVA"):
         if base_mach_bed != "Textured PEI Plate":
             mach_diff_keys.append("curr_bed_type")
         mach_flat["curr_bed_type"] = "Textured PEI Plate"
     safe_color = _safe_hex_color((part_filament or {}).get("color_hex"))
     if safe_color:
         fil_flat["default_filament_colour"] = [safe_color]
+    filaments = [fil_flat]
+    if release:
+        filaments.append(rel_flat)
+        # The slicer's command line crashes on a second filament unless the project lists a colour for each.
+        mach_flat["filament_colour"] = filament_colors(part_filament, release)
+        mach_flat["filament_map"] = ["1", "1"]
 
     proc_diff_keys = sorted(
         k for k in proc_overrides
@@ -102,23 +127,57 @@ def prepare_bambu_cli_profiles(
         or k not in base_proc_flat
     )
 
-    mp, pp, fp = tdir / "machine.json", tdir / "process.json", tdir / "filament.json"
+    mp, pp = tdir / "machine.json", tdir / "process.json"
     mp.write_text(json.dumps(mach_flat), encoding="utf-8")
     pp.write_text(json.dumps(proc_flat), encoding="utf-8")
-    fp.write_text(json.dumps(fil_flat), encoding="utf-8")
+    fil_paths = []
+    for i, flat in enumerate(filaments, start=1):
+        fil_paths.append(tdir / f"filament_{i}.json")
+        fil_paths[-1].write_text(json.dumps(flat), encoding="utf-8")
     return {
         "slicer_name": slicer_name,
         "slicer_bin": slicer_bin,
         "machine_json": mp,
         "process_json": pp,
-        "filament_json": fp,
+        "filament_arg": ";".join(str(p) for p in fil_paths),
+        "filament_cost_per_kg": [float(_first(f.get("filament_cost")) or 0) for f in filaments],
         "machine_preset": mach_leaf.name,
         "process_preset": proc_leaf.name,
-        "filament_preset": fil_leaf.name,
+        "filament_preset": " + ".join(leaf.name for leaf in (fil_leaf, rel_leaf) if leaf),
         "process_overrides": proc_overrides,
         "process_diff_keys": proc_diff_keys,
         "machine_diff_keys": mach_diff_keys,
     }
+
+def active_release(settings: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The second support material, when supports are on and one was chosen."""
+    release = settings.get("release_support")
+    return release if isinstance(release, dict) and str(settings.get("support_type") or "") != "none" else None
+
+
+def _profile_material(release: Dict[str, Any]) -> str:
+    return release["family"] if release["family"] in ("PLA", "PETG") else "PLA"
+
+
+def filament_colors(part_filament: Optional[Dict[str, Any]], release: Optional[Dict[str, Any]]) -> List[str]:
+    colors = [_safe_hex_color((part_filament or {}).get("color_hex")) or "#64748B"]
+    if release:
+        second = _safe_hex_color(release.get("color_hex")) or "#F59E0B"
+        # Two equal colours would make supports and part impossible to tell apart in the preview.
+        colors.append(second if second.upper() != colors[0].upper() else "#F59E0B")
+    return colors
+
+
+def _shared_tower_position(mach_flat: Dict[str, Any]) -> Dict[str, Any]:
+    """Place the prime tower where both nozzles of a two-nozzle printer can reach it."""
+    areas = mach_flat.get("extruder_printable_area")
+    if not isinstance(areas, list) or len(areas) < 2:
+        return {}
+    corners = [[tuple(float(v) for v in pt.split("x")) for pt in str(a).split(",")] for a in areas]
+    left = max(min(x for x, _ in c) for c in corners)
+    back = min(max(y for _, y in c) for c in corners)
+    return {"wipe_tower_x": [f"{left + 10:g}"], "wipe_tower_y": [f"{back - 90:g}"]}
+
 
 _INFILL_PATTERN_TO_BBL = {
     "gyroid": "gyroid",
@@ -449,7 +508,12 @@ def _scale_list_setting(existing: Any, value_str: str) -> Any:
     return value_str
 
 
-def build_process_overrides(proc_template: Dict[str, Any], settings: Dict[str, Any]) -> Dict[str, Any]:
+def build_process_overrides(
+    proc_template: Dict[str, Any],
+    settings: Dict[str, Any],
+    *,
+    pair: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     """Map Print Prep settings onto exact Bambu Studio / OrcaSlicer process keys."""
     sup_key = str(settings.get("support_type") or "tree_slim").strip().lower()
     sup_type, sup_style, sup_enable = _SUPPORT_STYLE_MAP.get(sup_key, ("tree(auto)", "tree_slim", "1"))
@@ -464,6 +528,21 @@ def build_process_overrides(proc_template: Dict[str, Any], settings: Dict[str, A
     infill_pat = _INFILL_PATTERN_TO_BBL.get(str(settings.get("infill_pattern") or "gyroid"), "gyroid")
     outer_speed = str(int(settings.get("outer_wall_speed_mm_s") or 80))
     accel_cap = str(int(settings.get("tall_part_accel_cap_mm_s2") or 3500))
+    release = active_release(settings)
+    second: Dict[str, Any] = {}
+    if release:
+        pair = dict(pair or ZERO_GAP)
+        if "support_interface_speed" in pair:
+            pair["support_interface_speed"] = _scale_list_setting(
+                proc_template.get("support_interface_speed"), pair["support_interface_speed"]
+            )
+        second = {
+            **pair,
+            "support_filament": "2" if release.get("base") == "release" else "1",
+            "support_interface_filament": "2",
+            # Without it, the first lines after every nozzle change are starved or stringy.
+            "enable_prime_tower": "1",
+        }
     return {
         "layer_height": str(settings.get("layer_height_mm") or "0.20"),
         "wall_loops": str(int(settings.get("walls") or 4)),
@@ -482,6 +561,7 @@ def build_process_overrides(proc_template: Dict[str, Any], settings: Dict[str, A
         "outer_wall_speed": _scale_list_setting(proc_template.get("outer_wall_speed"), outer_speed),
         "default_acceleration": _scale_list_setting(proc_template.get("default_acceleration"), accel_cap),
         "detect_thin_wall": "1" if settings.get("detect_thin_wall", True) else "0",
+        **second,
     }
 
 
@@ -498,19 +578,19 @@ def build_bambu_project_settings(
     pf = part_filament if isinstance(part_filament, dict) else {}
     mat = str(pf.get("material") or settings.get("material") or "PETG").upper().strip()
     fil_name = str(pf.get("filament_name") or f"Generic {mat}").strip()
-    color_hex = _safe_hex_color(pf.get("color_hex")) or "#64748B"
-
+    release = active_release(settings)
+    rel_mat = _profile_material(release) if release else ""
     proc_ov = build_process_overrides({}, settings)
     result: Dict[str, Any] = {
         "printer_model": model_name,
         "printer_settings_id": f"{model_name} {nozzle_s} nozzle",
         "nozzle_diameter": [nozzle_s, nozzle_s] if is_dual else [nozzle_s],
-        "filament_settings_id": [fil_name],
-        "filament_type": [_MATERIAL_TO_BBL.get(mat, mat)],
-        "filament_colour": [color_hex],
-        "filament_ids": [str(pf.get("filament_id") or "")],
-        "nozzle_temperature": [str(int(settings.get("nozzle_temp_c") or 245))],
-        "textured_plate_temp": [str(int(settings.get("bed_temp_c") or 75))],
+        "filament_settings_id": [fil_name] + ([release["filament_name"] or f"Generic {rel_mat}"] if release else []),
+        "filament_type": [_MATERIAL_TO_BBL.get(mat, mat)] + ([rel_mat] if release else []),
+        "filament_colour": filament_colors(pf, release),
+        "filament_ids": [str(pf.get("filament_id") or "")] + ([release["filament_id"]] if release else []),
+        "nozzle_temperature": [str(int(settings.get("nozzle_temp_c") or 245))] + ([{"PLA": "220", "PETG": "245"}[rel_mat]] if release else []),
+        "textured_plate_temp": [str(int(settings.get("bed_temp_c") or 75))] * (2 if release else 1),
         **proc_ov,
     }
     if not model_name:
@@ -533,15 +613,17 @@ def _stamp_different_settings_dict(
     filament_diff_keys: Sequence[str] = (),
     machine_diff_keys: Sequence[str] = (),
 ) -> None:
-    ds = list(ps.get("different_settings_to_system") or ["", "", ""])
-    while len(ds) < 3:
-        ds.append("")
+    # Order: process, one entry per filament, machine.
+    size = len(ps.get("filament_settings_id") or [""]) + 2
+    ds = list(ps.get("different_settings_to_system") or [])
+    ds += [""] * (size - len(ds))
     if process_diff_keys:
         ds[0] = _merge_diff_list(ds[0], process_diff_keys)
     if filament_diff_keys:
-        ds[1] = _merge_diff_list(ds[1], filament_diff_keys)
+        for i in range(1, size - 1):
+            ds[i] = _merge_diff_list(ds[i], filament_diff_keys)
     if machine_diff_keys:
-        ds[2] = _merge_diff_list(ds[2], machine_diff_keys)
+        ds[size - 1] = _merge_diff_list(ds[size - 1], machine_diff_keys)
     ps["different_settings_to_system"] = ds
 
 
@@ -551,14 +633,14 @@ def _inject_metadata_into_3mf(
     *,
     print_prep_meta: Dict[str, Any],
     fallback_project_settings: Optional[Dict[str, Any]] = None,
-    override_color_hex: str = "",
+    override_colors: Sequence[str] = (),
     process_diff_keys: Sequence[str] = (),
     filament_diff_keys: Sequence[str] = (),
     machine_diff_keys: Sequence[str] = (),
 ) -> None:
     tmp_path = dst_3mf.with_name(f".{dst_3mf.name}.tmp")
     eff_fil_keys = list(filament_diff_keys)
-    if override_color_hex and "filament_colour" not in eff_fil_keys:
+    if override_colors and "filament_colour" not in eff_fil_keys:
         eff_fil_keys.append("filament_colour")
     with zipfile.ZipFile(src_3mf, "r") as zin, zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as zout:
         has_ps = False
@@ -569,8 +651,8 @@ def _inject_metadata_into_3mf(
                 try:
                     ps = json.loads(raw.decode("utf-8"))
                     if isinstance(ps, dict):
-                        if override_color_hex:
-                            ps["filament_colour"] = [override_color_hex]
+                        if override_colors:
+                            ps["filament_colour"] = list(override_colors)
                         if process_diff_keys or eff_fil_keys or machine_diff_keys:
                             _stamp_different_settings_dict(
                                 ps,
@@ -623,6 +705,13 @@ def describe_slicer_file(path: Path, export_meta: Dict[str, Any]) -> Dict[str, A
     def val(key: str) -> str:
         return _first(cfg.get(key))
 
+    names = cfg.get("filament_settings_id") or cfg.get("filament_type") or []
+
+    def filament(key: str) -> str:
+        """Name of the filament a support part uses; empty when it simply uses the part's."""
+        idx = int(val(key) or 0)
+        return str(names[idx - 1]) if val("enable_support") == "1" and 1 <= idx <= len(names) else ""
+
     supports = "Off"
     if val("enable_support") == "1":
         style = val("support_style").replace("_", " ")
@@ -641,6 +730,8 @@ def describe_slicer_file(path: Path, export_meta: Dict[str, Any]) -> Dict[str, A
         ("Walls", val("wall_loops")),
         ("Infill", f"{val('sparse_infill_density')} {val('sparse_infill_pattern')}"),
         ("Supports", supports),
+        ("Support touching the part", filament("support_interface_filament")),
+        ("Support body", filament("support_filament")),
         ("Brim", brim),
         ("Outer wall speed", f"{val('outer_wall_speed')} mm/s"),
     )
@@ -663,7 +754,9 @@ def export_configured_3mf(
 ) -> Dict[str, Any]:
     """Export a slicer-ready `.3mf` embedding every decided filament, nozzle, layer, wall, infill, support, and brim setting."""
     portable_ps = build_bambu_project_settings(settings, printer_preset=printer_preset, part_filament=part_filament)
-    safe_color = _safe_hex_color((part_filament or {}).get("color_hex"))
+    release = active_release(settings)
+    known_color = _safe_hex_color((part_filament or {}).get("color_hex"))
+    colors = filament_colors(part_filament, release) if release or known_color else []
     skip_cli = os.environ.get("ORBITSCAN_SKIP_SLICER_LAUNCH") == "1" or "PYTEST_CURRENT_TEST" in os.environ
 
     if not skip_cli:
@@ -684,7 +777,7 @@ def export_configured_3mf(
                     "--arrange", "1",
                     "--ensure-on-bed",
                     "--load-settings", f"{prof['machine_json']};{prof['process_json']}",
-                    "--load-filaments", str(prof["filament_json"]),
+                    "--load-filaments", prof["filament_arg"],
                     "--outputdir", str(tdir),
                     "--export-3mf", "cli_out.3mf",
                     str(stl_path),
@@ -705,7 +798,7 @@ def export_configured_3mf(
                             out_path,
                             print_prep_meta=plan,
                             fallback_project_settings=portable_ps,
-                            override_color_hex=safe_color,
+                            override_colors=colors,
                             process_diff_keys=prof.get("process_diff_keys") or (),
                             machine_diff_keys=prof.get("machine_diff_keys") or (),
                         )
@@ -742,7 +835,7 @@ def export_configured_3mf(
             out_path,
             print_prep_meta=plan,
             fallback_project_settings=portable_ps,
-            override_color_hex=safe_color,
+            override_colors=colors,
             process_diff_keys=fallback_proc_keys,
         )
     finally:

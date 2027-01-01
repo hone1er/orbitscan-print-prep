@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
+
+from support_materials import apply_release_support
 
 VALID_INFILL_PATTERNS = ("gyroid", "cubic", "adaptive_cubic", "rectilinear")
 VALID_SUPPORT_TYPES = ("none", "tree_slim", "tree_auto", "tree_strong", "normal_snug")
@@ -59,6 +61,7 @@ def recommend_slicer_settings(
     nozzle_mm: Any = 0.4,
     notes: str = "",
     part_filament: Dict[str, Any] | None = None,
+    release: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Compute reliable, waste-conscious FDM slicer settings from orientation geometry."""
     pf = part_filament if isinstance(part_filament, dict) else {}
@@ -181,7 +184,7 @@ def recommend_slicer_settings(
     if isinstance(t_min, (int, float)) and isinstance(t_max, (int, float)) and 150 <= t_min <= t_max <= 350:
         nozzle_temp_c = int(round((float(t_min) + float(t_max)) * 0.5))
 
-    return {
+    settings = {
         "material": mat,
         "filament_name": str(pf.get("filament_name") or "").strip(),
         "filament_id": str(pf.get("filament_id") or "").strip(),
@@ -206,6 +209,7 @@ def recommend_slicer_settings(
         "nozzle_temp_c": nozzle_temp_c,
         "rationale": _build_rationale(orientation, support_type, brim_mm, walls, infill_pattern, infill_pct, accel_cap),
     }
+    return apply_release_support(settings, release)
 
 
 def _build_rationale(

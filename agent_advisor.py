@@ -302,6 +302,8 @@ async def consult_workflow_agent(
             "wobble_risk": c["wobble_risk"],
             "height_to_base_ratio": c["height_to_base_ratio"],
             "outside_support_pct": c["cosmetic_support_pct"],
+            "layer_step_pct": c.get("layer_step_pct"),
+            "stabiliser_safety": c.get("rocking_safety") if c.get("sturdy_fins") else None,
             "sacrificial_fins": c.get("sacrificial_fins"),
             "support_waste_pct": c["support_waste_pct"],
             "overhang_45_pct": c.get("overhang_45_pct"),
@@ -330,8 +332,10 @@ async def consult_workflow_agent(
     )
     baseline_ctx = {k: current_settings.get(k) for k in baseline_keys}
     eff_nozzle = current_settings.get("nozzle_mm", 0.4)
+    release = current_settings.get("release_support")
     part_context = {
         "material": material,
+        "easy_release_supports": release,
         "nozzle_locked": bool(nozzle_locked),
         "part_filament": part_filament or {},
         "printer_context": printer_context or {},
@@ -344,6 +348,7 @@ async def consult_workflow_agent(
             "support_waste_pct": (pre_simulation or {}).get("support_waste_pct"),
             "estimated_total_grams": (pre_simulation or {}).get("estimated_total_grams"),
             "estimated_print_time_min": (pre_simulation or {}).get("estimated_print_time_min"),
+            "estimated_cost": (pre_simulation or {}).get("estimated_cost"),
             "issues": (pre_simulation or {}).get("issues") or [],
             "decision_questions": (pre_simulation or {}).get("decision_questions") or [],
         },
@@ -403,11 +408,19 @@ async def consult_workflow_agent(
         if nozzle_locked
         else "nozzle_mm is set to auto; pick the best nozzle diameter for cost, quality, and repeatability."
     )
+    release_rule = (
+        f"EASY-RELEASE SUPPORTS ARE ON: {release['material']} contact layers under a {material} part, already set to zero gap. "
+        "Do not change support_top_z_mm or support_interface_layers, keep the stabilisers, and do not ask about the release spool: the printer check already does."
+        if release
+        else "Supports print in the part's own material. If easy-release supports (PLA with PETG) would clearly allow a better pose, say so in note."
+    )
     prompt = (
         "Follow the `fdm-print-prep` skill to compare the top 4 orientations (orientation_comparison.png and "
         "candidate_simulations), keep the outside surface at or near zero support, evaluate extra support beyond default, brim_type/width, and all common FDM issues, "
+        "weigh layer steps on the outside (layer_step_pct), print time, and filament cost, "
         "and escalate hardware/consumable conflicts via needs_user_decision + user_questions.\n"
         f"{lock_rule}\n"
+        f"{release_rule}\n"
         "Return ONLY a single JSON object with keys:\n"
         '{"visible_faces":"auto|outside|top|front|top_and_front|outer_sides|none_functional",'
         f'"candidate_index":0,"nozzle_mm":{eff_nozzle},"layer_height_mm":"{current_settings.get("layer_height_mm") or "0.20"}","walls":{current_settings.get("walls") or 4},"infill_pct":{current_settings.get("infill_pct") or 20},'

@@ -25,7 +25,15 @@ import numpy as np
 import trimesh
 from scipy.spatial import ConvexHull, cKDTree
 
-from sacrificial_supports import braced_base, build_fins, fins_summary, lean_axes, merge_fins
+from sacrificial_supports import (
+    MIN_ROCKING_SAFETY,
+    braced_base,
+    build_fins,
+    fins_summary,
+    lean_axes,
+    merge_fins,
+    rocking_safety,
+)
 
 PRINTER_BEDS_MM: Dict[str, Tuple[float, float, float]] = {
     "Bambu Lab H2D / H2C (325x320)": (325.0, 320.0, 325.0),
@@ -45,6 +53,14 @@ MIN_DISTINCT_DEG = 7.0  # closer build directions than this are the same choice 
 MAX_BRACED_TRIALS = 4
 LEAN_ANGLES_DEG = (0.0, 12.0, 24.0)
 OUTSIDE_SUPPORT_OK_PCT = 3.0  # "minimal or zero" support on the outside surface
+RELEASE_OUTSIDE_SUPPORT_OK_PCT = 8.0  # the same, when the contact layers peel off cleanly
+RELEASE_COSMETIC_FACTOR = 0.5
+TALL_MM = 80.0
+# Weight of visible layer steps on the outside; drafts and hidden structural parts do not care.
+LAYER_STEP_WEIGHT = {"max_quality": 3.0, "balanced": 1.5, "structural": 0.3, "fast_draft": 0.2}
+# What one hour and one unit of filament cost weigh against looks and stability.
+HOUR_WEIGHT = {"max_quality": 5.0, "balanced": 12.0, "structural": 8.0, "fast_draft": 35.0}
+COST_WEIGHT = {"max_quality": 4.0, "balanced": 10.0, "structural": 8.0, "fast_draft": 10.0}
 
 _CARDINAL_CANDIDATES: Tuple[Tuple[str, np.ndarray], ...] = (
     ("upright_+Z", np.eye(3, dtype=np.float64)),
@@ -330,8 +346,9 @@ def evaluate_orientation(
     bed_dims_mm: Tuple[float, float, float],
     visible_mask: np.ndarray,
     quality_goal: str = "max_quality",
+    release_support: bool = False,
 ) -> Dict[str, Any]:
-    """Score one candidate rotation on cosmetic protection, stability, support waste, and fit."""
+    """Score one candidate rotation on cosmetic protection, layer steps, stability, support waste, and fit."""
     verts = np.asarray(mesh.vertices, dtype=np.float64) @ rot.T
     faces = np.asarray(mesh.faces, dtype=np.int64)
     normals = np.asarray(mesh.face_normals, dtype=np.float64) @ rot.T
@@ -405,6 +422,11 @@ def evaluate_orientation(
         cosmetic_support_area = 0.0
         cosmetic_support_pct = 0.0
 
+    # Layer steps: none on upright walls, widest on shallow slopes. A truly flat top has no steps.
+    rise = np.abs(normals[:, 2])
+    sloped = visible_mask & (rise < 0.9995)
+    layer_step_pct = float((areas[sloped] * rise[sloped]).sum()) / vis_area * 100.0 if vis_area > 1e-6 else 0.0
+
     floating_islands = _estimate_floating_islands(centers, overhang_45_mask, 0.0)
 
     bed_x, bed_y, bed_z = bed_dims_mm
@@ -423,6 +445,9 @@ def evaluate_orientation(
     # Weighted multi-objective loss (lower is better)
     goal = str(quality_goal or "max_quality").lower()
     w_cosmetic = 8.0 if goal == "max_quality" else (5.0 if goal == "balanced" else (2.5 if goal == "structural" else 1.5))
+    if release_support:
+        w_cosmetic *= RELEASE_COSMETIC_FACTOR  # contact layers that peel off leave a much cleaner face
+    w_step = LAYER_STEP_WEIGHT.get(goal, 1.5)
     w_wobble = 6.0 if goal in ("max_quality", "structural") else 4.0
     w_waste = 1.6 if goal == "fast_draft" else 1.1
     w_overhang = 2.0 if goal == "max_quality" else 1.3
@@ -431,7 +456,7 @@ def evaluate_orientation(
     score = (
         0.0 if fits_bed else 5000.0
     )
-    score += cosmetic_support_pct * w_cosmetic
+    score += cosmetic_support_pct * w_cosmetic + layer_step_pct * w_step
     score += overhang_45_pct * w_overhang + overhang_60_pct * (w_overhang * 0.9)
     score += support_waste_pct * w_waste
     score += floating_islands * 8.0
@@ -460,6 +485,7 @@ def evaluate_orientation(
         "label": label,
         "wobble_penalty": round(wobble_penalty, 3),
         "sacrificial_supports": False,
+        "release_support": release_support,
         "rotation_3x3": [[round(float(x), 6) for x in row] for row in rot],
         "score": round(float(score), 3),
         "fits_bed": bool(fits_bed),
@@ -480,6 +506,7 @@ def evaluate_orientation(
         "support_waste_pct": round(support_waste_pct, 2),
         "cosmetic_support_pct": round(cosmetic_support_pct, 2),
         "cosmetic_support_area_mm2": round(cosmetic_support_area, 2),
+        "layer_step_pct": round(layer_step_pct, 1),
         "floating_islands": int(floating_islands),
         "part_volume_cm3": round(part_volume_mm3 / 1000.0, 2),
     }
@@ -492,6 +519,7 @@ def evaluate_custom_euler_orientation(
     bed_dims_mm: Tuple[float, float, float],
     visible_mask: np.ndarray,
     quality_goal: str = "max_quality",
+    release_support: bool = False,
 ) -> Dict[str, Any]:
     """Evaluate a custom Euler XYZ rotation `[rx, ry, rz]` (degrees) with the same physics scorer."""
     rx, ry, rz = [float(v) for v in rotation_deg[:3]]
@@ -510,6 +538,7 @@ def evaluate_custom_euler_orientation(
         bed_dims_mm=bed_dims_mm,
         visible_mask=visible_mask,
         quality_goal=quality_goal,
+        release_support=release_support,
     )
 
 
@@ -522,6 +551,7 @@ def solve_orientations(
     quality_goal: str = "max_quality",
     allow_sacrificial: bool = True,
     nozzle_mm: float = 0.4,
+    release_support: bool = False,
 ) -> Tuple[str, List[Dict[str, Any]]]:
     """Evaluate candidate orientations and return `(effective_visible_mode, sorted_candidates)`."""
     bed_dims = parse_bed_dims(printer_preset)
@@ -530,7 +560,13 @@ def solve_orientations(
 
     def _score(label: str, rot: np.ndarray) -> Dict[str, Any]:
         return evaluate_orientation(
-            mesh, label, rot, bed_dims_mm=bed_dims, visible_mask=vis_mask, quality_goal=quality_goal
+            mesh,
+            label,
+            rot,
+            bed_dims_mm=bed_dims,
+            visible_mask=vis_mask,
+            quality_goal=quality_goal,
+            release_support=release_support,
         )
 
     scored = [_score(label, rot) for label, rot in generate_candidate_orientations(mesh)[:MAX_ORIENTATIONS]]
@@ -547,8 +583,12 @@ def solve_orientations(
     ranked = distinct_orientations(scored)
     if allow_sacrificial:
         # Angles that only fail because they would tip: try holding them with breakaway fins.
-        unstable = [c for c in ranked if c["fits_bed"] and c["wobble_risk"] != "low" and c["wobble_penalty"] > 0]
-        unstable.sort(key=lambda c: (c["cosmetic_support_pct"] > OUTSIDE_SUPPORT_OK_PCT, c["score"] - c["wobble_penalty"]))
+        # A tall part on easy-release supports needs them too, because those supports can let go mid-print.
+        unstable = [
+            c for c in ranked
+            if c["fits_bed"] and ((c["wobble_risk"] != "low" and c["wobble_penalty"] > 0) or needs_stabilisers(c))
+        ]
+        unstable.sort(key=lambda c: (c["cosmetic_support_pct"] > outside_support_limit(c), c["score"] - c["wobble_penalty"]))
         for cand in unstable[:MAX_BRACED_TRIALS]:
             base_rot = np.asarray(cand["rotation_3x3"], dtype=np.float64)
             for axis in lean_axes(_rotate_to_bed(mesh, cand), vis_mask)[:1]:
@@ -558,6 +598,9 @@ def solve_orientations(
                     braced = brace_candidate(mesh, pose, vis_mask, bed_dims_mm=bed_dims, nozzle_mm=nozzle_mm)
                     if braced is not None:
                         ranked.append(braced)
+                        if needs_stabilisers(pose):
+                            # The same pose without its stabilisers is never the better choice.
+                            ranked = [c for c in ranked if c["rotation_3x3"] != pose["rotation_3x3"] or c is braced]
         ranked.sort(key=_preference)
         ranked = distinct_orientations(ranked)
     for cand in ranked:
@@ -575,8 +618,12 @@ def brace_candidate(
 ) -> Optional[Dict[str, Any]]:
     """Return the candidate held by breakaway fins, or None when fins cannot make it stable."""
     oriented = _rotate_to_bed(mesh, cand)
-    fins = build_fins(oriented, visible_mask, nozzle_mm=nozzle_mm)
+    sturdy = needs_stabilisers(cand)
+    fins = build_fins(oriented, visible_mask, nozzle_mm=nozzle_mm, sturdy=sturdy)
     if not fins:
+        return None
+    safety = rocking_safety(oriented, fins)
+    if sturdy and (len(fins) < 2 or safety < MIN_ROCKING_SAFETY):  # one thin fin can still twist
         return None
     base_width, hull_area, hull = _min_rect_width_and_hull_area(braced_base(oriented, fins))
     com = np.asarray(cand["com_xyz_mm"], dtype=np.float64)
@@ -603,12 +650,52 @@ def brace_candidate(
         "com_to_base_ratio": round(float(com[2]) / max(base_width, 1.0), 2),
         "com_inside_base": True,
         "com_margin_mm": round(margin, 2),
+        "sturdy_fins": sturdy,
+        "rocking_safety": safety,
     }
+
+
+def needs_stabilisers(cand: Dict[str, Any]) -> bool:
+    """Tall parts on easy-release supports must also be held by something that cannot peel away."""
+    width = min(cand["extents_mm"][:2])
+    return bool(cand.get("release_support")) and cand["extents_mm"][2] >= TALL_MM and (
+        cand["extents_mm"][2] > width or cand["height_to_base_ratio"] > 1.5
+    ) and cand["support_volume_cm3"] > 0.5
+
+
+def outside_support_limit(cand: Dict[str, Any]) -> float:
+    """Share of the outside that may touch supports before a pose counts as a poor one."""
+    return RELEASE_OUTSIDE_SUPPORT_OK_PCT if cand.get("release_support") else OUTSIDE_SUPPORT_OK_PCT
+
+
+def rank_sliced_poses(poses: List[Dict[str, Any]], sims: List[Dict[str, Any]], goal: str) -> List[int]:
+    """Order poses again once real print time and cost are known. Poses the slicer refused go last."""
+
+    def key(i: int) -> Tuple[bool, bool, bool, float]:
+        cand, sim = poses[i], sims[i]
+        total = (
+            cand["score"]
+            + sim["estimated_print_time_min"] / 60.0 * HOUR_WEIGHT.get(goal, 5.0)
+            + float(sim.get("estimated_cost") or 0.0) * COST_WEIGHT.get(goal, 4.0)
+        )
+        return (sim.get("estimate_source") != "slicer", *_preference(cand)[:2], total)
+
+    return sorted(range(len(poses)), key=key)
+
+
+def put_smoothest_forward(ranked: List[Dict[str, Any]], within: int) -> List[Dict[str, Any]]:
+    """Make sure the clean, stable pose with the finest layer steps is among the ones that get sliced."""
+    good = [c for c in ranked if c["fits_bed"] and c["wobble_risk"] != "high" and c["cosmetic_support_pct"] <= outside_support_limit(c)]
+    best = min(good, key=lambda c: c["layer_step_pct"], default=None)
+    if best is None or any(c is best for c in ranked[:within]):
+        return ranked
+    rest = [c for c in ranked if c is not best]
+    return [*rest[: within - 1], best, *rest[within - 1 :]]
 
 
 def _preference(cand: Dict[str, Any]) -> Tuple[bool, bool, float]:
     """Fit first, then a clean and stable outside surface, then the weighted score."""
-    clean = cand["cosmetic_support_pct"] <= OUTSIDE_SUPPORT_OK_PCT and cand["wobble_risk"] != "high"
+    clean = cand["cosmetic_support_pct"] <= outside_support_limit(cand) and cand["wobble_risk"] != "high"
     return (not cand["fits_bed"], not clean, cand["score"])
 
 
@@ -650,6 +737,7 @@ def set_sacrificial_supports(
             bed_dims_mm=bed,
             visible_mask=mask,
             quality_goal=quality_goal,
+            release_support=bool(cand.get("release_support")),
         )
     return {**changed, "visible_mode": mode}
 
@@ -661,7 +749,7 @@ def apply_orientation(
     out = _rotate_to_bed(mesh, candidate)
     if candidate.get("sacrificial_supports"):
         mask = _compute_visible_face_mask(mesh, str(candidate.get("visible_mode") or "outside"))
-        fins = build_fins(out, mask, nozzle_mm=nozzle_mm)
+        fins = build_fins(out, mask, nozzle_mm=nozzle_mm, sturdy=bool(candidate.get("sturdy_fins")))
         if fins:
             out = merge_fins(out, fins)
     return out

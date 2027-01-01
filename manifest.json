@@ -1,9 +1,9 @@
 {
   "id": "print-prep",
   "name": "Print Prep, Orientation & Simulation",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "category": "slicer",
-  "description": "Orients parts to hide supports off visible faces, stabilizes tall parts against wobble, tunes walls/infill/supports/brim, inherits your OrbitScan Studio AI agent or uses a custom override, and simulates layer-by-layer printability before handing off to Bambu Studio / Auto-Print.",
+  "description": "Orients parts to hide supports off visible faces, stabilizes tall parts against wobble, can use easy-release PLA/PETG supports, tunes walls/infill/supports/brim, inherits your OrbitScan Studio AI agent or uses a custom override, and simulates layer-by-layer printability before handing off to Bambu Studio / Auto-Print.",
   "icon": "🧭",
   "url": "http://127.0.0.1:8565",
   "standalone_url": "http://127.0.0.1:8565",
@@ -61,7 +61,13 @@
     {"name": "infill_pct", "type": "string", "description": "Recommended infill percentage"},
     {"name": "infill_pattern", "type": "string", "description": "Recommended infill pattern"},
     {"name": "support_type", "type": "string", "description": "Recommended support style"},
-    {"name": "sacrificial_fins", "type": "string", "description": "Number of breakaway fins added to the print file (0 when none)"},
+    {"name": "two_materials", "type": "string", "description": "yes when the supports use a second material, otherwise no"},
+    {"name": "support_interface_material", "type": "string", "description": "Material of the support layers that touch the part; empty when it is the part's own"},
+    {"name": "support_base_material", "type": "string", "description": "Material of the support body"},
+    {"name": "support_filament_slot", "type": "string", "description": "Printer slot of the second material, when known"},
+    {"name": "estimated_cost", "type": "string", "description": "Filament cost at the slicer's price per kg"},
+    {"name": "layer_step_pct", "type": "number", "description": "How much visible layer stepping the outside gets (0 when all walls stand upright)"},
+    {"name": "sacrificial_fins", "type": "string", "description": "Number of breakaway fins or stabilisers added to the print file (0 when none)"},
     {"name": "brim_type", "type": "string", "description": "Recommended brim type: no_brim, outer_only, or outer_and_inner"},
     {"name": "brim_mm", "type": "string", "description": "Recommended brim width (mm)"},
     {"name": "readiness_verdict", "type": "string", "description": "Simulation verdict: PASS, WARN, or FAIL"},
@@ -111,6 +117,20 @@
       "type": "select",
       "options": ["auto", "outside", "top", "front", "top_and_front", "outer_sides", "none_functional"],
       "default": "auto"
+    },
+    {
+      "name": "support_material",
+      "label": "Second Material for Supports",
+      "type": "select",
+      "options": [
+        {"value": "inherit_part", "label": "Use the project's pre-flight choice"},
+        {"value": "off", "label": "Off: one material"},
+        {"value": "auto", "label": "Easy release, pick for me (PLA with PETG)"},
+        {"value": "PLA", "label": "PLA (for PETG parts)"},
+        {"value": "PETG", "label": "PETG (for PLA parts)"},
+        {"value": "SUPPORT", "label": "Support for PLA/PETG spool"}
+      ],
+      "default": "inherit_part"
     },
     {
       "name": "sacrificial_supports",
