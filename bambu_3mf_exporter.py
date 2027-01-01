@@ -24,7 +24,7 @@ import sys
 import tempfile
 import zipfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import trimesh
 
@@ -73,20 +73,32 @@ def prepare_bambu_cli_profiles(
 
     mach_leaf = _pick_machine_profile(bbl_root, tags, model_name, nozzle_s)
     proc_leaf = _pick_process_profile(bbl_root, tags, layer_h, nozzle_s)
-    fil_leaf = _pick_filament_profile(bbl_root, tags, material, part_filament)
+    fil_leaf = _pick_filament_profile(bbl_root, tags, material, part_filament, nozzle_s=nozzle_s)
     if not (mach_leaf and proc_leaf and fil_leaf):
         return None
 
     mach_flat = _flatten_bbl_profile(mach_leaf, bbl_root / "machine")
+    base_mach_bed = mach_flat.get("curr_bed_type")
     _seed_multi_extruder_nozzles(mach_flat)
-    proc_flat = _flatten_bbl_profile(proc_leaf, bbl_root / "process")
+    base_proc_flat = _flatten_bbl_profile(proc_leaf, bbl_root / "process")
+    proc_flat = dict(base_proc_flat)
     fil_flat = _flatten_bbl_profile(fil_leaf, bbl_root / "filament")
-    proc_flat.update(build_process_overrides(proc_flat, settings))
+    proc_overrides = build_process_overrides(base_proc_flat, settings)
+    proc_flat.update(proc_overrides)
+    mach_diff_keys: List[str] = []
     if material not in ("PLA", "PVA"):
+        if base_mach_bed != "Textured PEI Plate":
+            mach_diff_keys.append("curr_bed_type")
         mach_flat["curr_bed_type"] = "Textured PEI Plate"
     safe_color = _safe_hex_color((part_filament or {}).get("color_hex"))
     if safe_color:
         fil_flat["default_filament_colour"] = [safe_color]
+
+    proc_diff_keys = sorted(
+        k for k in proc_overrides
+        if k in base_proc_flat and _norm_cfg_val(proc_overrides[k]) != _norm_cfg_val(base_proc_flat[k])
+        or k not in base_proc_flat
+    )
 
     mp, pp, fp = tdir / "machine.json", tdir / "process.json", tdir / "filament.json"
     mp.write_text(json.dumps(mach_flat), encoding="utf-8")
@@ -101,6 +113,9 @@ def prepare_bambu_cli_profiles(
         "machine_preset": mach_leaf.name,
         "process_preset": proc_leaf.name,
         "filament_preset": fil_leaf.name,
+        "process_overrides": proc_overrides,
+        "process_diff_keys": proc_diff_keys,
+        "machine_diff_keys": mach_diff_keys,
     }
 
 _INFILL_PATTERN_TO_BBL = {
@@ -300,26 +315,47 @@ def _pick_machine_profile(bbl_root: Path, tags: Tuple[str, ...], model_name: str
     return None
 
 
+def _norm_cfg_val(v: Any) -> str:
+    if isinstance(v, list):
+        return str(v[0]) if v else ""
+    return str(v)
+
+
+def _filament_compatible_with_nozzle(filename: str, nozzle_s: str) -> bool:
+    """Reject filament profiles pinned to a DIFFERENT nozzle diameter than `nozzle_s`."""
+    m = re.search(r"\b(\d\.\d)\s+nozzle\b", filename.lower())
+    if m is None:
+        return True
+    return m.group(1) == nozzle_s
+
+
 def _pick_process_profile(bbl_root: Path, tags: Tuple[str, ...], layer_h: str, nozzle_s: str) -> Optional[Path]:
     proc_dir = bbl_root / "process"
     if not proc_dir.is_dir():
         return None
-    target_lh = float(layer_h or 0.20)
+    try:
+        target_lh = float(layer_h or 0.20)
+    except ValueError:
+        target_lh = 0.20
     for tag in tags:
         all_for_tag = [
-            p for p in sorted(proc_dir.glob(f"*@BBL {tag}.json"))
+            p for p in sorted(proc_dir.glob(f"*@BBL {tag}*.json"))
             if "template" not in p.name.lower()
         ]
-        # Filter nozzle-specific presets cleanly
         if nozzle_s == "0.4":
-            cands = [p for p in all_for_tag if " nozzle" not in p.name]
+            cands = [p for p in all_for_tag if " nozzle" not in p.name.lower() or " 0.4 nozzle" in p.name.lower()]
         else:
-            cands = [p for p in all_for_tag if f"{nozzle_s} nozzle" in p.name]
-        if not cands:
-            cands = [p for p in all_for_tag if " nozzle" not in p.name] or all_for_tag
+            cands = [p for p in all_for_tag if f" {nozzle_s} nozzle" in p.name.lower()]
         if not cands:
             continue
-        for pat in (f"{layer_h}mm Standard", f"{layer_h}mm High Quality", f"{layer_h}mm Optimal", f"{layer_h}mm"):
+        for pat in (
+            f"{layer_h}mm Standard",
+            f"{layer_h}mm Balanced Quality",
+            f"{layer_h}mm Balanced Strength",
+            f"{layer_h}mm High Quality",
+            f"{layer_h}mm Optimal",
+            f"{layer_h}mm",
+        ):
             hit = next((p for p in cands if p.name.startswith(pat)), None)
             if hit is not None:
                 return hit
@@ -337,6 +373,8 @@ def _pick_filament_profile(
     tags: Tuple[str, ...],
     material: str,
     part_filament: Optional[Dict[str, Any]],
+    *,
+    nozzle_s: str = "0.4",
 ) -> Optional[Path]:
     fil_dir = bbl_root / "filament"
     if not fil_dir.is_dir():
@@ -345,6 +383,9 @@ def _pick_filament_profile(
     want_id = str(pf.get("filament_id") or "").strip().upper()
     want_name = str(pf.get("filament_name") or "").strip().lower()
     mat_up = _MATERIAL_TO_BBL.get(str(material or "PETG").upper().strip(), str(material or "PETG").upper().strip())
+
+    def _sort_nozzle(paths: List[Path]) -> List[Path]:
+        return sorted(paths, key=lambda p: (0 if f" {nozzle_s} nozzle" in p.name.lower() else 1, p.name))
 
     # 1. Match exact Bambu filament_id via @base.json inherits chain
     if want_id:
@@ -358,9 +399,11 @@ def _pick_filament_profile(
                 base_names.add(str(data.get("name") or p.stem).strip().lower())
         if base_names:
             for tag in tags:
-                for p in sorted(fil_dir.rglob(f"*@BBL {tag}.json")):
-                    if "0.2 nozzle" in p.name:
-                        continue
+                cands = _sort_nozzle([
+                    p for p in fil_dir.rglob(f"*@BBL {tag}*.json")
+                    if _filament_compatible_with_nozzle(p.name, nozzle_s)
+                ])
+                for p in cands:
                     try:
                         data = json.loads(p.read_text(encoding="utf-8"))
                     except Exception:
@@ -371,20 +414,26 @@ def _pick_filament_profile(
     # 2. Match filament display name
     if want_name:
         for tag in tags:
-            for p in sorted(fil_dir.rglob(f"*@BBL {tag}.json")):
-                if "0.2 nozzle" in p.name:
-                    continue
-                if want_name in p.name.lower():
-                    return p
+            hits = _sort_nozzle([
+                p for p in fil_dir.rglob(f"*@BBL {tag}*.json")
+                if _filament_compatible_with_nozzle(p.name, nozzle_s) and want_name in p.name.lower()
+            ])
+            if hits:
+                return hits[0]
 
     # 3. Generic / Bambu Basic fallback
     for tag in tags:
         for pat in (
+            f"Generic {mat_up} @BBL {tag} {nozzle_s} nozzle.json",
             f"Generic {mat_up} @BBL {tag}.json",
+            f"Bambu {mat_up} Basic @BBL {tag} {nozzle_s} nozzle.json",
             f"Bambu {mat_up} Basic @BBL {tag}.json",
             f"*{mat_up}*{tag}*.json",
         ):
-            hits = [p for p in sorted(fil_dir.glob(pat)) if "0.2 nozzle" not in p.name]
+            hits = _sort_nozzle([
+                p for p in fil_dir.glob(pat)
+                if _filament_compatible_with_nozzle(p.name, nozzle_s)
+            ])
             if hits:
                 return hits[0]
     return None
@@ -401,6 +450,13 @@ def build_process_overrides(proc_template: Dict[str, Any], settings: Dict[str, A
     sup_key = str(settings.get("support_type") or "tree_slim").strip().lower()
     sup_type, sup_style, sup_enable = _SUPPORT_STYLE_MAP.get(sup_key, ("tree(auto)", "tree_slim", "1"))
     brim_mm = int(settings.get("brim_mm") or 0)
+    raw_brim_type = str(settings.get("brim_type") or "").strip().lower()
+    if brim_mm <= 0:
+        brim_type = "no_brim"
+    elif raw_brim_type in ("outer_only", "outer_and_inner"):
+        brim_type = raw_brim_type
+    else:
+        brim_type = "outer_only"
     infill_pat = _INFILL_PATTERN_TO_BBL.get(str(settings.get("infill_pattern") or "gyroid"), "gyroid")
     outer_speed = str(int(settings.get("outer_wall_speed_mm_s") or 80))
     accel_cap = str(int(settings.get("tall_part_accel_cap_mm_s2") or 3500))
@@ -416,7 +472,7 @@ def build_process_overrides(proc_template: Dict[str, Any], settings: Dict[str, A
         "support_on_build_plate_only": "1" if settings.get("support_on_build_plate_only", True) else "0",
         "support_top_z_distance": f"{float(settings.get('support_top_z_mm') or 0.24):.2f}",
         "support_interface_top_layers": str(int(settings.get("support_interface_layers") if settings.get("support_interface_layers") is not None else 2)),
-        "brim_type": "outer_only" if brim_mm > 0 else "no_brim",
+        "brim_type": brim_type,
         "brim_width": str(brim_mm),
         "elefant_foot_compensation": f"{float(settings.get('elephant_foot_comp_mm') if settings.get('elephant_foot_comp_mm') is not None else 0.15):.2f}",
         "outer_wall_speed": _scale_list_setting(proc_template.get("outer_wall_speed"), outer_speed),
@@ -459,6 +515,30 @@ def build_bambu_project_settings(
     return result
 
 
+def _merge_diff_list(existing: Any, keys: Sequence[str]) -> str:
+    cur = [x for x in str(existing or "").split(";") if x]
+    return ";".join(sorted(set(cur) | {str(k) for k in keys if str(k).strip()}))
+
+
+def _stamp_different_settings_dict(
+    ps: Dict[str, Any],
+    *,
+    process_diff_keys: Sequence[str] = (),
+    filament_diff_keys: Sequence[str] = (),
+    machine_diff_keys: Sequence[str] = (),
+) -> None:
+    ds = list(ps.get("different_settings_to_system") or ["", "", ""])
+    while len(ds) < 3:
+        ds.append("")
+    if process_diff_keys:
+        ds[0] = _merge_diff_list(ds[0], process_diff_keys)
+    if filament_diff_keys:
+        ds[1] = _merge_diff_list(ds[1], filament_diff_keys)
+    if machine_diff_keys:
+        ds[2] = _merge_diff_list(ds[2], machine_diff_keys)
+    ps["different_settings_to_system"] = ds
+
+
 def _inject_metadata_into_3mf(
     src_3mf: Path,
     dst_3mf: Path,
@@ -466,29 +546,50 @@ def _inject_metadata_into_3mf(
     print_prep_meta: Dict[str, Any],
     fallback_project_settings: Optional[Dict[str, Any]] = None,
     override_color_hex: str = "",
+    process_diff_keys: Sequence[str] = (),
+    filament_diff_keys: Sequence[str] = (),
+    machine_diff_keys: Sequence[str] = (),
 ) -> None:
     tmp_path = dst_3mf.with_name(f".{dst_3mf.name}.tmp")
+    eff_fil_keys = list(filament_diff_keys)
+    if override_color_hex and "filament_colour" not in eff_fil_keys:
+        eff_fil_keys.append("filament_colour")
     with zipfile.ZipFile(src_3mf, "r") as zin, zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as zout:
         has_ps = False
         for item in zin.infolist():
             raw = zin.read(item.filename)
             if item.filename == "Metadata/project_settings.config":
                 has_ps = True
-                if override_color_hex:
-                    try:
-                        ps = json.loads(raw.decode("utf-8"))
-                        if isinstance(ps, dict):
+                try:
+                    ps = json.loads(raw.decode("utf-8"))
+                    if isinstance(ps, dict):
+                        if override_color_hex:
                             ps["filament_colour"] = [override_color_hex]
-                            raw = json.dumps(ps, indent=4).encode("utf-8")
-                    except Exception:
-                        pass
+                        if process_diff_keys or eff_fil_keys or machine_diff_keys:
+                            _stamp_different_settings_dict(
+                                ps,
+                                process_diff_keys=[k for k in process_diff_keys if k in ps],
+                                filament_diff_keys=[k for k in eff_fil_keys if k in ps],
+                                machine_diff_keys=[k for k in machine_diff_keys if k in ps],
+                            )
+                        raw = json.dumps(ps, indent=4).encode("utf-8")
+                except Exception:
+                    pass
             if item.filename == "Metadata/orbitscan_print_prep.json":
                 continue
             zout.writestr(item, raw)
         if not has_ps and fallback_project_settings is not None:
+            fb_ps = dict(fallback_project_settings)
+            if process_diff_keys or eff_fil_keys or machine_diff_keys:
+                _stamp_different_settings_dict(
+                    fb_ps,
+                    process_diff_keys=process_diff_keys,
+                    filament_diff_keys=eff_fil_keys,
+                    machine_diff_keys=machine_diff_keys,
+                )
             zout.writestr(
                 "Metadata/project_settings.config",
-                json.dumps(fallback_project_settings, indent=4).encode("utf-8"),
+                json.dumps(fb_ps, indent=4).encode("utf-8"),
             )
         zout.writestr(
             "Metadata/orbitscan_print_prep.json",
@@ -552,6 +653,8 @@ def export_configured_3mf(
                             print_prep_meta=plan,
                             fallback_project_settings=portable_ps,
                             override_color_hex=safe_color,
+                            process_diff_keys=prof.get("process_diff_keys") or (),
+                            machine_diff_keys=prof.get("machine_diff_keys") or (),
                         )
                         return {
                             "engine": "bambu_studio_cli",
@@ -580,12 +683,14 @@ def export_configured_3mf(
         tf.write(raw_bytes)
         tmp_src = Path(tf.name)
     try:
+        fallback_proc_keys = sorted(build_process_overrides({}, settings).keys())
         _inject_metadata_into_3mf(
             tmp_src,
             out_path,
             print_prep_meta=plan,
             fallback_project_settings=portable_ps,
             override_color_hex=safe_color,
+            process_diff_keys=fallback_proc_keys,
         )
     finally:
         tmp_src.unlink(missing_ok=True)

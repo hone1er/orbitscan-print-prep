@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import json
@@ -339,7 +340,7 @@ def test_skill_loaded_and_workspace_files_sent_to_advisor(
     import httpx
 
     skill = agent_advisor.load_print_prep_skill()
-    assert "Low Cost" in skill and "High Quality" in skill and "Repeatability" in skill
+    assert "nozzle_locked" in skill and "orientation_comparison.png" in skill and "needs_user_decision" in skill
 
     stl_path = tmp_path / "part.stl"
     box = trimesh.creation.box(extents=(140.0, 60.0, 40.0))
@@ -405,7 +406,7 @@ def test_skill_loaded_and_workspace_files_sent_to_advisor(
     ws_names = [f["name"] for f in captured["json"].get("workspace_files") or []]
     assert set(ws_names) >= {"SKILL.md", "input_part.stl", "orientation_candidates.json", "part_context.json", "orientation_preview.png"}
     assert len(captured["json"].get("images") or []) == 1
-    assert "Low Cost" in captured["json"]["system_prompt"]
+    assert "nozzle_locked" in captured["json"]["system_prompt"]
     assert prox["skill_used"] == "fdm-print-prep"
     assert prox["overrides"]["nozzle_mm"] == 0.6
     assert prox["overrides"]["rotation_deg"] == [0.0, 0.0, 45.0]
@@ -689,3 +690,329 @@ def test_flatten_bbl_profile_resolves_include_and_seeds_multi_extruder_nozzles(t
     )
     assert ps_h2d["extruder_nozzle_count"] == ["1", "1"]
     assert len(ps_h2d["extruder_nozzle_slot"]) == 2
+
+
+def test_locked_nozzle_never_overridden_and_comparison_staged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import agent_advisor
+
+    box = trimesh.creation.box(extents=(80.0, 60.0, 12.0))
+    seen_req: dict = {}
+
+    async def _fake_consult(**kwargs):
+        seen_req["nozzle_locked"] = kwargs["nozzle_locked"]
+        seen_req["has_comparison"] = kwargs["comparison_image_path"] is not None and kwargs["comparison_image_path"].is_file()
+        seen_req["cand_sim_count"] = len(kwargs["candidate_simulations"] or [])
+        clamped = agent_advisor.validate_and_clamp_advisor_json(
+            {"nozzle_mm": 0.4, "walls": 5, "brim_type": "outer_and_inner", "brim_mm": 6},
+            num_candidates=len(kwargs["candidates"]),
+            nozzle_locked=kwargs["nozzle_locked"],
+        )
+        assert "nozzle_mm" not in clamped
+        assert clamped["_ignored_locked_nozzle"] == 0.4
+        clamped.pop("_ignored_locked_nozzle", None)
+        return {
+            "used": True,
+            "via": "studio_proxy",
+            "skill_used": "fdm-print-prep",
+            "provider": "mock",
+            "overrides": clamped,
+            "needs_user_decision": False,
+            "user_questions": [],
+        }
+
+    monkeypatch.setattr(server, "consult_workflow_agent", _fake_consult)
+    res = asyncio.run(
+        server._run_optimization_pipeline(
+            box,
+            stem="cover",
+            jdir=tmp_path,
+            fields={"nozzle_mm": "0.6", "agent_mode": "inherit_studio", "simulate_print": True},
+        )
+    )
+    assert seen_req["nozzle_locked"] is True
+    assert seen_req["has_comparison"] is True
+    assert seen_req["cand_sim_count"] == 4
+    assert res["outputs"]["nozzle_mm"] == "0.6"
+    assert res["outputs"]["walls"] == "5"
+    assert res["outputs"]["brim_type"] == "outer_and_inner"
+    assert any(a["name"] == "orientation_comparison.png" for a in res["artifacts"])
+
+    # Auto nozzle mode permits AI selection
+    clamped_auto = agent_advisor.validate_and_clamp_advisor_json(
+        {"nozzle_mm": 0.6}, num_candidates=4, nozzle_locked=False
+    )
+    assert clamped_auto["nozzle_mm"] == 0.6
+
+
+def test_thin_rim_outer_and_inner_brim_and_diff_settings_stamp(tmp_path: Path) -> None:
+    import zipfile
+
+    import bambu_3mf_exporter
+
+    ori = {
+        "label": "upright_+Z",
+        "extents_mm": [180.0, 120.0, 30.0],
+        "fits_bed": True,
+        "height_to_base_ratio": 0.25,
+        "overhang_45_pct": 12.0,
+        "overhang_60_pct": 4.0,
+        "bed_contact_mm2": 1800.0,
+        "hull_area_mm2": 18000.0,  # 10% rim fill -> hollow cover!
+        "floating_islands": 0,
+        "cosmetic_support_pct": 0.2,
+        "wobble_risk": "low",
+        "support_volume_cm3": 20.0,
+        "part_volume_cm3": 35.0,
+        "support_waste_pct": 20.0,
+    }
+    settings = slicer_advisor.recommend_slicer_settings(ori, material="PETG", quality_goal="balanced", nozzle_mm="0.6")
+    assert settings["brim_type"] == "outer_and_inner"
+    assert settings["brim_mm"] >= 5
+
+    box = trimesh.creation.box(extents=(30.0, 20.0, 10.0))
+    raw_3mf = tmp_path / "raw.3mf"
+    dst_3mf = tmp_path / "dst.3mf"
+    box.export(str(raw_3mf))
+    ps = bambu_3mf_exporter.build_bambu_project_settings(settings, printer_preset="Bambu Lab H2C")
+    assert ps["brim_type"] == "outer_and_inner"
+    bambu_3mf_exporter._inject_metadata_into_3mf(
+        raw_3mf,
+        dst_3mf,
+        print_prep_meta={"test": True},
+        fallback_project_settings=ps,
+        process_diff_keys=["enable_support", "wall_loops", "brim_type", "brim_width"],
+        machine_diff_keys=["curr_bed_type"],
+    )
+    with zipfile.ZipFile(dst_3mf, "r") as zf:
+        got = json.loads(zf.read("Metadata/project_settings.config").decode("utf-8"))
+    proc_diffs = got["different_settings_to_system"][0].split(";")
+    assert "enable_support" in proc_diffs and "brim_type" in proc_diffs and "wall_loops" in proc_diffs
+
+
+def test_printer_context_missing_slot_nozzle_mismatch_ai_escalation_and_reply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(server, "JOBS_DIR", tmp_path)
+    server._JOBS.clear()
+    box = trimesh.creation.box(extents=(40.0, 30.0, 10.0))
+    printer_ctx = {
+        "has_connection": True,
+        "printer_name": "H2C",
+        "protocol": "bambu_lan",
+        "synced_filaments": [
+            {"slot_key": "ams:128:0", "slot_label": "HT1", "material": "PETG", "filament_name": "PETG Basic", "color_name": "Black", "remain_pct": 85},
+        ],
+        "synced_nozzles": [
+            {"id": "0", "extruder_id": 0, "diameter_mm": 0.4, "nozzle_type": "hardened_steel", "installed": True},
+        ],
+    }
+
+    with TestClient(server.app) as client:
+        r = client.post(
+            "/run",
+            json={
+                "stl_base64": _mesh_to_b64_stl(box),
+                "part_filament": {"material": "PETG", "filament_slot": "ams:0:3"},
+                "printer_context": printer_ctx,
+                "fields": {"nozzle_mm": "0.6", "agent_mode": "deterministic_only", "simulate_print": True},
+            },
+        )
+        assert r.status_code == 200
+        job_id = r.json()["job_id"]
+        done = _wait_for_job(client, job_id)
+        assert done["status"] == "waiting_input"
+        assert done["needs_reply"] is True
+        qs_joined = " ".join(done["open_questions"])
+        assert "ams:0:3" in qs_joined and "HT1" in qs_joined
+        assert "0.6 mm nozzle" in qs_joined and "0.4 mm" in qs_joined
+
+        # Reply with inline nozzle + slot fix -> completes cleanly
+        r_rep = client.post(f"/jobs/{job_id}/reply", json={"message": "use 0.4mm and HT1"})
+        assert r_rep.status_code == 200
+        after = _wait_for_job(client, job_id)
+        assert after["status"] == "completed", after
+        assert after["outputs"]["nozzle_mm"] == "0.4"
+        assert after["outputs"]["filament_slot"] == "ams:128:0"
+
+    # AI-raised needs_user_decision pauses cleanly
+    async def _fake_ask(**_kw):
+        return {
+            "used": True,
+            "via": "studio_proxy",
+            "skill_used": "fdm-print-prep",
+            "provider": "mock",
+            "overrides": {"needs_user_decision": True, "user_questions": ["Confirm internal support removal access."]},
+            "needs_user_decision": True,
+            "user_questions": ["Confirm internal support removal access."],
+        }
+
+    monkeypatch.setattr(server, "consult_workflow_agent", _fake_ask)
+    res_ai = asyncio.run(
+        server._run_optimization_pipeline(
+            box,
+            stem="ai_q",
+            jdir=tmp_path / "ai_q",
+            fields={"nozzle_mm": "0.4", "agent_mode": "inherit_studio"},
+        )
+    )
+    assert res_ai["status"] == "waiting_input"
+    assert res_ai["needs_reply"] is True
+    assert "Confirm internal support removal access." in res_ai["open_questions"]
+
+
+def test_extract_json_object_balanced_braces_and_pick_06_process(tmp_path: Path) -> None:
+    import agent_advisor
+    import bambu_3mf_exporter
+
+    prose = 'Here is my analysis {not json} followed by:\n```json\n{"walls": 5, "brim_type": "outer_and_inner", "note": "Keep {flat} base"}\n```\nDone.'
+    parsed = agent_advisor._extract_json_object(prose)
+    assert parsed["walls"] == 5 and parsed["brim_type"] == "outer_and_inner" and "{flat}" in parsed["note"]
+
+    bbl = tmp_path / "BBL"
+    (bbl / "process").mkdir(parents=True)
+    (bbl / "filament").mkdir(parents=True)
+    (bbl / "process" / "0.20mm Standard @BBL H2C.json").write_text("{}", encoding="utf-8")
+    (bbl / "process" / "0.24mm Balanced Quality @BBL H2C 0.6 nozzle.json").write_text("{}", encoding="utf-8")
+    (bbl / "filament" / "Bambu PETG Basic @BBL H2C 0.4 nozzle.json").write_text("{}", encoding="utf-8")
+    (bbl / "filament" / "Bambu PETG Basic @BBL H2C.json").write_text("{}", encoding="utf-8")
+
+    proc_06 = bambu_3mf_exporter._pick_process_profile(bbl, ("H2C",), "0.24", "0.6")
+    assert proc_06 is not None and proc_06.name == "0.24mm Balanced Quality @BBL H2C 0.6 nozzle.json"
+    fil_06 = bambu_3mf_exporter._pick_filament_profile(bbl, ("H2C",), "PETG", {"filament_name": "PETG Basic"}, nozzle_s="0.6")
+    assert fil_06 is not None and fil_06.name == "Bambu PETG Basic @BBL H2C.json"
+
+
+@pytest.mark.parametrize(
+    ("reply", "expected"),
+    [
+        ("use 0.4mm", "0.4"),
+        ("use 0.4mm and HT1", "0.4"),
+        ("switch to the 0.6 mm nozzle", "0.6"),
+        ("nozzle 0.8", "0.8"),
+        ("use 0.2mm layers", ""),
+        ("use 0.2 mm layer height please", ""),
+        ("leave a 0.4 mm gap under supports", ""),
+        ("more brim", ""),
+    ],
+)
+def test_only_an_explicit_nozzle_reply_changes_the_nozzle(reply: str, expected: str) -> None:
+    assert server._nozzle_from_reply(reply) == expected
+
+
+def _h2c_context(**extra) -> dict:
+    """Spool and nozzle inventory as a real H2C reported it on 2026-12-31."""
+    return {
+        "has_connection": True,
+        "printer_name": "H2C",
+        "synced_filaments": [
+            {"slot_key": "ams:0:1", "slot_label": "A2", "material": "PETG", "filament_name": "PETG HF", "remain_pct": 9},
+            {"slot_key": "ams:0:0", "slot_label": "A1", "material": "PETG", "filament_name": "PETG Translucent", "remain_pct": 100},
+        ],
+        "synced_nozzles": [{"id": str(i), "diameter_mm": d, "installed": True} for i, d in ((20, 0.4), (1, 0.6), (16, 0.2), (0, 0.6))],
+        "unidentified_slots": [{"slot_key": "ams:0:3", "slot_label": "A4"}],
+        **extra,
+    }
+
+
+def _readiness(slot: str, nozzle: str, ctx: dict) -> list[str]:
+    box = trimesh.creation.box(extents=(40.0, 30.0, 10.0))
+    _, cands = orientation_engine.solve_orientations(box)
+    pf = {"material": "PETG", "filament_slot": slot}
+    settings = slicer_advisor.recommend_slicer_settings(cands[0], material="PETG", nozzle_mm=nozzle, quality_goal="balanced", part_filament=pf)
+    sim = print_simulator.simulate_print_geometry(
+        orientation_engine.apply_orientation(box, cands[0]), cands[0], settings, printer_context=ctx, part_filament=pf
+    )
+    return sim["decision_questions"]
+
+
+def test_printer_questions_match_what_the_printer_reports() -> None:
+    # Any nozzle on the toolheads or in the rack counts, and auto-match uses the fullest spool (not the 9% one).
+    assert _readiness("auto_match", "0.6", _h2c_context()) == []
+
+    # A spool of unknown type is not the same as an empty slot.
+    unknown = _readiness("ams:0:3", "0.6", _h2c_context())
+    assert len(unknown) == 1 and "A4" in unknown[0] and "does not know its filament type" in unknown[0]
+    empty = _readiness("ams:0:3", "0.6", _h2c_context(unidentified_slots=[]))
+    assert len(empty) == 1 and "does not report a spool" in empty[0]
+
+    missing = _readiness("auto_match", "0.8", _h2c_context())
+    assert len(missing) == 1 and "no 0.8 mm nozzle" in missing[0] and "use 0.6mm" in missing[0]
+
+
+def test_reply_uses_fresh_printer_state_and_reports_the_operators_slot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(server, "JOBS_DIR", tmp_path)
+    server._JOBS.clear()
+    box = trimesh.creation.box(extents=(40.0, 30.0, 10.0))
+    body = {
+        "stl_base64": _mesh_to_b64_stl(box),
+        "part_filament": {"material": "PETG", "filament_slot": "ams:0:3"},
+        "printer_context": _h2c_context(),
+        "fields": {"nozzle_mm": "0.6", "agent_mode": "deterministic_only"},
+    }
+    with TestClient(server.app) as client:
+        job_id = client.post("/run", json=body).json()["job_id"]
+        paused = _wait_for_job(client, job_id)
+        assert paused["status"] == "waiting_input"
+        assert paused["outputs"]["operator_filament_slot"] == ""
+
+        # B1 only exists in the refreshed inventory sent with the reply; the layer note leaves the nozzle alone.
+        fresh = _h2c_context()
+        fresh["synced_filaments"].append({"slot_key": "ams:1:0", "slot_label": "B1", "material": "PETG", "remain_pct": 90})
+        client.post(f"/jobs/{job_id}/reply", json={"message": "use B1, with 0.2mm layers", "printer_context": fresh})
+        done = _wait_for_job(client, job_id)
+    assert done["status"] == "completed", done
+    assert done["outputs"]["operator_filament_slot"] == "ams:1:0"
+    assert done["outputs"]["nozzle_mm"] == "0.6"
+
+
+def test_advisor_asking_for_a_decision_without_questions_still_pauses(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def _fake_ask(**_kw):
+        return {"used": True, "overrides": {"note": "Rim may warp."}, "needs_user_decision": True, "user_questions": []}
+
+    monkeypatch.setattr(server, "consult_workflow_agent", _fake_ask)
+    res = asyncio.run(
+        server._run_optimization_pipeline(
+            trimesh.creation.box(extents=(40.0, 30.0, 10.0)),
+            stem="ask",
+            jdir=tmp_path,
+            fields={"nozzle_mm": "0.4", "agent_mode": "inherit_studio"},
+        )
+    )
+    assert res["status"] == "waiting_input"
+    assert "Rim may warp." in res["open_questions"][0]
+
+
+def test_slicer_weight_replaces_the_rough_estimate_for_the_spool_check() -> None:
+    ctx = _h2c_context()
+    ctx["synced_filaments"] = [{"slot_key": "ams:0:0", "slot_label": "A1", "material": "PETG", "remain_pct": 15}]
+    settings = {"material": "PETG", "nozzle_mm": 0.6}
+    pf = {"material": "PETG", "filament_slot": "ams:0:0"}
+    # 150 g left covers the 111 g rough estimate but not the 191 g the slicer reports.
+    assert print_simulator.printer_readiness_questions(settings, ctx, pf, 111.1) == []
+    sim = {"verdict": "PASS", "checks": [], "issues": [], "estimated_total_grams": 111.1, "estimated_print_time_min": 210.9, "decision_questions": []}
+    print_simulator.apply_slicer_estimate(sim, {"weight_g": 191.1, "prediction_min": 581.4}, settings, ctx, pf)
+    assert sim["estimated_total_grams"] == 191.1 and sim["estimated_print_time_min"] == 581.4
+    assert sim["verdict"] == "WARN"
+    assert len(sim["decision_questions"]) == 1 and "191 g needed" in sim["decision_questions"][0]
+
+
+def test_comparison_sheet_draws_solid_unmirrored_parts(tmp_path: Path) -> None:
+    import numpy as np
+    from PIL import Image
+
+    import preview_renderer
+
+    sphere = trimesh.creation.icosphere(subdivisions=6, radius=20.0)  # 80k faces
+    _, cands = orientation_engine.solve_orientations(sphere)
+    out = preview_renderer.render_orientation_comparison_sheet(sphere, cands[:4], tmp_path / "cmp.png")
+    panel = np.array(Image.open(out))[165:215, 105:155].reshape(-1, 3)
+    assert (panel == preview_renderer.CARD).all(axis=1).mean() < 0.01
+
+    # Seen from -Y, +X is on the right and -Y is nearest; seen from +X, +Y is on the right.
+    pts = np.array([[1.0, 0, 0], [-1.0, 0, 0], [0, 1.0, 0], [0, -1.0, 0], [0, 0, 1.0]])
+    front, front_depth = preview_renderer._project_points(pts, "front", (0, 0, 100, 100))
+    assert front[0, 0] > front[1, 0] and front_depth[3] > front_depth[2]
+    side, side_depth = preview_renderer._project_points(pts, "side", (0, 0, 100, 100))
+    assert side[2, 0] > side[3, 0] and side_depth[0] > side_depth[1]

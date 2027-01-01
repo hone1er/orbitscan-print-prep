@@ -21,7 +21,13 @@ from typing import Any, Dict, List, Optional, Tuple
 import httpx
 
 from orientation_engine import VISIBLE_FACE_MODES
-from slicer_advisor import VALID_INFILL_PATTERNS, VALID_LAYER_HEIGHTS, VALID_NOZZLES, VALID_SUPPORT_TYPES
+from slicer_advisor import (
+    VALID_BRIM_TYPES,
+    VALID_INFILL_PATTERNS,
+    VALID_LAYER_HEIGHTS,
+    VALID_NOZZLES,
+    VALID_SUPPORT_TYPES,
+)
 
 SKILL_PATH = Path(__file__).resolve().parent / "skills" / "fdm-print-prep" / "SKILL.md"
 MAX_STAGED_STL_BYTES = 18 * 1024 * 1024
@@ -101,10 +107,21 @@ def advisor_status() -> Dict[str, Any]:
     }
 
 
+_KNOWN_ADVISOR_KEYS = frozenset({
+    "visible_faces", "candidate_index", "rotation_deg", "nozzle_mm", "layer_height_mm",
+    "walls", "infill_pct", "infill_pattern", "support_type", "support_threshold_deg",
+    "support_on_build_plate_only", "support_top_z_mm", "support_interface_layers",
+    "extra_support_notes", "brim_type", "brim_mm", "outer_wall_speed_mm_s",
+    "tall_part_accel_cap_mm_s2", "elephant_foot_comp_mm", "orientation_comparison_notes",
+    "needs_user_decision", "user_questions", "note",
+})
+
+
 def validate_and_clamp_advisor_json(
     raw: Any,
     *,
     num_candidates: int,
+    nozzle_locked: bool = False,
 ) -> Dict[str, Any]:
     """Strictly clamp every AI-returned recommendation to safe physical bounds."""
     if not isinstance(raw, dict):
@@ -121,6 +138,8 @@ def validate_and_clamp_advisor_json(
         out["infill_pct"] = max(15, min(100, int(round(raw["infill_pct"]))))
     if isinstance(raw.get("brim_mm"), (int, float)) and not isinstance(raw.get("brim_mm"), bool):
         out["brim_mm"] = max(0, min(10, int(round(raw["brim_mm"]))))
+    if isinstance(raw.get("brim_type"), str) and raw["brim_type"] in VALID_BRIM_TYPES:
+        out["brim_type"] = raw["brim_type"]
     if isinstance(raw.get("infill_pattern"), str) and raw["infill_pattern"] in VALID_INFILL_PATTERNS:
         out["infill_pattern"] = raw["infill_pattern"]
     if isinstance(raw.get("support_type"), str) and raw["support_type"] in VALID_SUPPORT_TYPES:
@@ -132,7 +151,11 @@ def validate_and_clamp_advisor_json(
     if isinstance(raw.get("nozzle_mm"), (int, float)) and not isinstance(raw.get("nozzle_mm"), bool):
         nv = float(raw["nozzle_mm"])
         if math.isfinite(nv) and 0.15 <= nv <= 1.0:
-            out["nozzle_mm"] = min(VALID_NOZZLES, key=lambda n: abs(n - nv))
+            snapped = min(VALID_NOZZLES, key=lambda n: abs(n - nv))
+            if nozzle_locked:
+                out["_ignored_locked_nozzle"] = snapped
+            else:
+                out["nozzle_mm"] = snapped
     if isinstance(raw.get("rotation_deg"), list) and len(raw["rotation_deg"]) == 3:
         vals: List[float] = []
         valid_rot = True
@@ -158,21 +181,82 @@ def validate_and_clamp_advisor_json(
         out["tall_part_accel_cap_mm_s2"] = max(1000, min(8000, int(round(raw["tall_part_accel_cap_mm_s2"]))))
     if isinstance(raw.get("elephant_foot_comp_mm"), (int, float)) and not isinstance(raw.get("elephant_foot_comp_mm"), bool):
         out["elephant_foot_comp_mm"] = round(max(0.0, min(0.35, float(raw["elephant_foot_comp_mm"]))), 2)
-    if isinstance(raw.get("note"), str) and raw["note"].strip():
-        out["note"] = raw["note"].strip()[:240]
+    for str_key in ("note", "extra_support_notes", "orientation_comparison_notes"):
+        if isinstance(raw.get(str_key), str) and raw[str_key].strip():
+            out[str_key] = raw[str_key].strip()[:240]
+    if isinstance(raw.get("needs_user_decision"), bool):
+        out["needs_user_decision"] = raw["needs_user_decision"]
+    if isinstance(raw.get("user_questions"), list):
+        qs: List[str] = []
+        for q in raw["user_questions"]:
+            if isinstance(q, str) and q.strip():
+                qs.append(q.strip()[:240])
+            if len(qs) >= 5:
+                break
+        if qs:
+            out["user_questions"] = qs
     return out
 
 
 def _extract_json_object(text: str) -> Dict[str, Any]:
+    """Parse the best balanced JSON object from prose, fenced blocks, or raw JSON output."""
     raw = str(text or "").strip()
-    m = re.search(r"\{.*\}", raw, re.S)
-    if not m:
+    if not raw:
         return {}
-    try:
-        parsed = json.loads(m.group(0))
-        return parsed if isinstance(parsed, dict) else {}
-    except Exception:
+    candidates: List[Dict[str, Any]] = []
+
+    for m in re.finditer(r"```(?:json)?\s*(\{.*?\})\s*```", raw, re.S | re.I):
+        try:
+            parsed = json.loads(m.group(1))
+            if isinstance(parsed, dict):
+                candidates.append(parsed)
+        except Exception:
+            pass
+
+    # Balanced-brace scanner respecting JSON strings & escapes
+    n = len(raw)
+    i = 0
+    while i < n:
+        if raw[i] != "{":
+            i += 1
+            continue
+        depth = 0
+        in_str = False
+        esc = False
+        j = i
+        while j < n:
+            ch = raw[j]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+            else:
+                if ch == '"':
+                    in_str = True
+                elif ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        snippet = raw[i : j + 1]
+                        try:
+                            parsed = json.loads(snippet)
+                            if isinstance(parsed, dict):
+                                candidates.append(parsed)
+                        except Exception:
+                            pass
+                        i = j
+                        break
+            j += 1
+        i += 1
+
+    if not candidates:
         return {}
+    known = [c for c in candidates if any(k in _KNOWN_ADVISOR_KEYS for k in c)]
+    return known[-1] if known else candidates[-1]
 
 
 async def consult_workflow_agent(
@@ -185,9 +269,13 @@ async def consult_workflow_agent(
     studio_advisor: Optional[Dict[str, Any]] = None,
     source_mesh_path: Optional[Path] = None,
     preview_image_path: Optional[Path] = None,
+    comparison_image_path: Optional[Path] = None,
     reference_photos: Optional[List[Dict[str, Any]]] = None,
     part_filament: Optional[Dict[str, Any]] = None,
     pre_simulation: Optional[Dict[str, Any]] = None,
+    candidate_simulations: Optional[List[Dict[str, Any]]] = None,
+    nozzle_locked: bool = False,
+    printer_context: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Optionally ask Studio's advisor proxy or a standalone env-configured model to refine print prep."""
     mode = str(agent_mode or "inherit_studio").strip().lower()
@@ -231,17 +319,22 @@ async def consult_workflow_agent(
         "support_on_build_plate_only",
         "support_top_z_mm",
         "support_interface_layers",
+        "brim_type",
         "brim_mm",
         "outer_wall_speed_mm_s",
         "tall_part_accel_cap_mm_s2",
         "elephant_foot_comp_mm",
     )
     baseline_ctx = {k: current_settings.get(k) for k in baseline_keys}
+    eff_nozzle = current_settings.get("nozzle_mm", 0.4)
     part_context = {
         "material": material,
+        "nozzle_locked": bool(nozzle_locked),
         "part_filament": part_filament or {},
+        "printer_context": printer_context or {},
         "install_notes": install_notes or "",
         "baseline_settings": baseline_ctx,
+        "candidate_simulations": candidate_simulations or [],
         "baseline_simulation": {
             "verdict": (pre_simulation or {}).get("verdict"),
             "effective_height_to_base": (pre_simulation or {}).get("effective_height_to_base"),
@@ -249,6 +342,7 @@ async def consult_workflow_agent(
             "estimated_total_grams": (pre_simulation or {}).get("estimated_total_grams"),
             "estimated_print_time_min": (pre_simulation or {}).get("estimated_print_time_min"),
             "issues": (pre_simulation or {}).get("issues") or [],
+            "decision_questions": (pre_simulation or {}).get("decision_questions") or [],
         },
     }
 
@@ -284,6 +378,13 @@ async def consult_workflow_agent(
             images.append({"name": "orientation_preview.png", "base64": prev_b64})
             workspace_files.append({"name": "orientation_preview.png", "base64": prev_b64})
             files_provided.append("orientation_preview.png")
+    if comparison_image_path is not None and comparison_image_path.is_file() and not comparison_image_path.is_symlink():
+        raw_cmp = comparison_image_path.read_bytes()
+        if raw_cmp and len(raw_cmp) <= MAX_STAGED_IMAGE_BYTES:
+            cmp_b64 = base64.b64encode(raw_cmp).decode("ascii")
+            images.append({"name": "orientation_comparison.png", "base64": cmp_b64})
+            workspace_files.append({"name": "orientation_comparison.png", "base64": cmp_b64})
+            files_provided.append("orientation_comparison.png")
     for idx, photo in enumerate((reference_photos or [])[:2]):
         if not isinstance(photo, dict):
             continue
@@ -293,20 +394,32 @@ async def consult_workflow_agent(
         if len(raw_b64) <= 4 * (MAX_STAGED_IMAGE_BYTES // 3 + 2):
             images.append({"name": f"reference_photo_{idx + 1}.jpg", "base64": raw_b64})
 
+    lock_rule = (
+        f"CRITICAL: nozzle_mm is LOCKED to {eff_nozzle} by the operator — DO NOT change nozzle_mm. "
+        "If thin walls or installed printer nozzles conflict, keep nozzle_mm unchanged and set needs_user_decision=true."
+        if nozzle_locked
+        else "nozzle_mm is set to auto; pick the best nozzle diameter for cost, quality, and repeatability."
+    )
     prompt = (
-        "Follow the `fdm-print-prep` skill to orient and prepare this part for the best balance of "
-        "low cost, high quality, and consistent repeatability. Return ONLY a single JSON object with keys:\n"
+        "Follow the `fdm-print-prep` skill to compare the top 4 orientations (orientation_comparison.png and "
+        "candidate_simulations), evaluate extra support beyond default, brim_type/width, and all common FDM issues, "
+        "and escalate hardware/consumable conflicts via needs_user_decision + user_questions.\n"
+        f"{lock_rule}\n"
+        "Return ONLY a single JSON object with keys:\n"
         '{"visible_faces":"auto|top|front|top_and_front|outer_sides|none_functional",'
-        '"candidate_index":0,"nozzle_mm":0.4,"layer_height_mm":"0.16","walls":4,"infill_pct":20,'
+        f'"candidate_index":0,"nozzle_mm":{eff_nozzle},"layer_height_mm":"{current_settings.get("layer_height_mm") or "0.20"}","walls":{current_settings.get("walls") or 4},"infill_pct":{current_settings.get("infill_pct") or 20},'
         '"infill_pattern":"gyroid|cubic|adaptive_cubic|rectilinear",'
         '"support_type":"none|tree_slim|tree_auto|tree_strong|normal_snug",'
         '"support_threshold_deg":32,"support_on_build_plate_only":true,"support_top_z_mm":0.24,'
-        '"support_interface_layers":2,"brim_mm":4,"outer_wall_speed_mm_s":80,'
-        '"tall_part_accel_cap_mm_s2":3500,"elephant_foot_comp_mm":0.15,"note":"short rationale"}\n'
+        '"support_interface_layers":2,"extra_support_notes":"...","brim_type":"no_brim|outer_only|outer_and_inner","brim_mm":4,'
+        '"outer_wall_speed_mm_s":80,"tall_part_accel_cap_mm_s2":3500,"elephant_foot_comp_mm":0.15,'
+        '"orientation_comparison_notes":"...","needs_user_decision":false,"user_questions":[],"note":"short rationale"}\n'
         "(Optionally include \"rotation_deg\":[rx,ry,rz] only if better than every indexed candidate.)\n"
-        f"Material: {material}\nFilament metadata: {json.dumps(part_filament or {})}\n"
+        f"Material: {material}\nNozzle locked: {bool(nozzle_locked)}\nFilament metadata: {json.dumps(part_filament or {})}\n"
+        f"Printer context: {json.dumps(printer_context or {})}\n"
         f"Install notes: {install_notes or 'none'}\n"
         f"Baseline settings: {json.dumps(baseline_ctx)}\n"
+        f"Candidate simulations (top 4): {json.dumps(candidate_simulations or [])}\n"
         f"Baseline simulation: {json.dumps(part_context['baseline_simulation'])}\n"
         f"Top orientations: {json.dumps(top_summary)}"
     )
@@ -372,16 +485,23 @@ async def consult_workflow_agent(
         overrides = validate_and_clamp_advisor_json(
             _extract_json_object(str(body.get("text") or "")),
             num_candidates=len(candidates),
+            nozzle_locked=nozzle_locked,
         )
+        ignored_locked_noz = overrides.pop("_ignored_locked_nozzle", None)
+        needs_dec = bool(overrides.get("needs_user_decision", False))
+        user_qs = list(overrides.get("user_questions") or [])
         return {
-            "used": bool(overrides),
+            "used": bool(overrides) or needs_dec or bool(user_qs),
             "via": "studio_proxy",
             "skill_used": "fdm-print-prep" if skill_md else None,
             "files_provided": files_provided,
             "provider": str(body.get("provider") or "studio"),
             "model": str(body.get("model") or ""),
             "overrides": overrides,
-            "reason": "" if overrides else "Studio advisor response did not include valid overrides.",
+            "ignored_locked_nozzle": ignored_locked_noz,
+            "needs_user_decision": needs_dec,
+            "user_questions": user_qs,
+            "reason": "" if (overrides or needs_dec or user_qs) else "Studio advisor response did not include valid overrides.",
         }
 
     # Standalone fallback (env-var opt-in only)

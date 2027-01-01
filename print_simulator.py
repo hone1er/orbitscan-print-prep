@@ -9,6 +9,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -165,10 +167,178 @@ def _estimate_min_thin_wall_mm(mesh: trimesh.Trimesh) -> Optional[float]:
     return round(float(np.percentile(valid, 10)), 2)
 
 
+def _material_matches_spool(requested_material: str, tray_material: str) -> bool:
+    req = str(requested_material or "").upper().strip()
+    tray = str(tray_material or "").upper().strip()
+    if not req or not tray:
+        return False
+    if req == tray:
+        return True
+    if req == "PLA" and tray == "PLA+":
+        return True
+    return req == "PLA+" and tray == "PLA"
+
+
+def printer_readiness_questions(
+    settings: Dict[str, Any],
+    printer_context: Dict[str, Any],
+    part_filament: Optional[Dict[str, Any]],
+    needed_grams: float,
+) -> List[str]:
+    """Ask about anything the printer reports that conflicts with the planned filament or nozzle."""
+    questions: List[str] = []
+    material = str(settings.get("material") or "PETG").upper()
+    nozzle_mm = float(settings.get("nozzle_mm") or 0.4)
+    p_name = str(printer_context.get("printer_name") or "printer")
+    synced_fils = [t for t in (printer_context.get("synced_filaments") or []) if isinstance(t, dict)]
+    synced_nozs = [n for n in (printer_context.get("synced_nozzles") or []) if isinstance(n, dict)]
+
+    if synced_fils:
+        pf = part_filament if isinstance(part_filament, dict) else {}
+        req_slot = str(pf.get("filament_slot") or settings.get("filament_slot") or "").strip()
+        explicit_slot = req_slot and req_slot not in ("auto_match", "printer_default", "inherit_part")
+        # Same preference as Studio's auto-match: the active spool, then the fullest.
+        matching_trays = sorted(
+            (t for t in synced_fils if _material_matches_spool(material, str(t.get("material") or ""))),
+            key=lambda t: (not t.get("is_active"), -(t["remain_pct"] if t.get("remain_pct") is not None else 50)),
+        )
+        unidentified = {
+            str(s.get("slot_key") or ""): str(s.get("slot_label") or s.get("slot_key") or "")
+            for s in (printer_context.get("unidentified_slots") or [])
+            if isinstance(s, dict)
+        }
+
+        def _fmt_tray(t: Dict[str, Any]) -> str:
+            lbl = str(t.get("slot_label") or t.get("slot_key") or "?")
+            nm = str(t.get("filament_name") or t.get("material") or "")
+            col = str(t.get("color_name") or "").strip()
+            rem = t.get("remain_pct")
+            rem_s = f", {rem}%" if isinstance(rem, (int, float)) else ""
+            col_s = f" {col}" if col else ""
+            return f"{lbl} ({nm}{col_s}{rem_s})"
+
+        matched_tray: Optional[Dict[str, Any]] = None
+        if explicit_slot:
+            matched_tray = next((t for t in synced_fils if str(t.get("slot_key") or "") == req_slot), None)
+            if matched_tray is None:
+                avail = ", ".join(_fmt_tray(t) for t in (matching_trays or synced_fils)[:4])
+                hint_slot = str((matching_trays[0] if matching_trays else synced_fils[0]).get("slot_label") or "A1")
+                if req_slot in unidentified:
+                    q = (
+                        f"Slot {unidentified[req_slot]} on {p_name} holds a spool, but the printer does not know its filament type. "
+                        f"Reply 'approve' if it is {material}, or 'use {hint_slot}' to switch. Identified spools: {avail}."
+                    )
+                else:
+                    q = (
+                        f"{p_name} does not report a spool in the selected slot '{req_slot}'. "
+                        f"Available: {avail}. Load the spool, reply 'use {hint_slot}', or reply 'approve' to continue."
+                    )
+                questions.append(q)
+            elif not _material_matches_spool(material, str(matched_tray.get("material") or "")):
+                q = (
+                    f"Loaded spool in {_fmt_tray(matched_tray)} is {matched_tray.get('material')}, "
+                    f"not planned {material}. Swap spools, reply 'approve' to use it anyway, or pick another slot."
+                )
+                questions.append(q)
+        elif not matching_trays:
+            avail = ", ".join(_fmt_tray(t) for t in synced_fils[:4])
+            q = (
+                f"No {material} filament is loaded on {p_name} (available: {avail}). "
+                f"Load {material} or reply 'approve' to continue with default."
+            )
+            questions.append(q)
+        else:
+            matched_tray = matching_trays[0]
+
+        if matched_tray is not None:
+            rem = matched_tray.get("remain_pct")
+            if isinstance(rem, (int, float)):
+                est_rem_g = (float(rem) / 100.0) * 1000.0
+                if rem <= 10 or est_rem_g < needed_grams * 1.15:
+                    others = [t for t in matching_trays if str(t.get("slot_key") or "") != str(matched_tray.get("slot_key") or "")]
+                    alt_txt = f" Other loaded options: {', '.join(_fmt_tray(t) for t in others[:3])}." if others else ""
+                    q = (
+                        f"Spool {_fmt_tray(matched_tray)} is low (~{est_rem_g:.0f} g est. left vs ~{needed_grams:.0f} g needed)."
+                        f"{alt_txt} Reply 'use <slot>' to switch, load a fuller spool, or reply 'approve'."
+                    )
+                    questions.append(q)
+
+    if synced_nozs:
+        installed_dias = sorted({
+            round(float(n["diameter_mm"]), 2)
+            for n in synced_nozs
+            if n.get("installed", True) and n.get("diameter_mm") is not None
+        })
+        if installed_dias and all(abs(d - nozzle_mm) > 0.05 for d in installed_dias):
+            inst_str = ", ".join(f"{d:.1f} mm" for d in installed_dias)
+            nearest = min(installed_dias, key=lambda d: abs(d - nozzle_mm))
+            q = (
+                f"{p_name} reports no {nozzle_mm:.1f} mm nozzle (it reports: {inst_str}). "
+                f"Swap the nozzle, reply 'use {nearest:.1f}mm' to re-prep for the installed nozzle, "
+                "or reply 'approve' to proceed anyway."
+            )
+            questions.append(q)
+    return questions
+
+
+def _readiness_check(questions: List[str], printer_context: Dict[str, Any]) -> Dict[str, Any]:
+    name = str(printer_context.get("printer_name") or "printer")
+    return {
+        "id": "printer_readiness",
+        "label": "Printer Hardware & Filament Readiness",
+        "status": "WARN" if questions else "PASS",
+        "detail": " ".join(questions) or f"Loaded consumables and nozzle match on {name}.",
+    }
+
+
+def apply_slicer_estimate(
+    sim_report: Dict[str, Any],
+    slicer_check: Dict[str, Any],
+    settings: Dict[str, Any],
+    printer_context: Optional[Dict[str, Any]],
+    part_filament: Optional[Dict[str, Any]],
+) -> None:
+    """Replace the rough geometric weight and time with the slicer's, then re-check the spool against them."""
+    if not slicer_check.get("weight_g"):
+        return
+    sim_report["estimated_total_grams"] = slicer_check["weight_g"]
+    if slicer_check.get("prediction_min"):
+        sim_report["estimated_print_time_min"] = slicer_check["prediction_min"]
+    sim_report["estimate_source"] = "slicer"
+    if not printer_context:
+        return
+    questions = printer_readiness_questions(settings, printer_context, part_filament, slicer_check["weight_g"])
+    sim_report["decision_questions"] = questions
+    check = _readiness_check(questions, printer_context)
+    sim_report["checks"] = [c for c in sim_report.get("checks", []) if c.get("id") != check["id"]] + [check]
+    sim_report["issues"] = [i for i in sim_report.get("issues", []) if check["label"] not in i]
+    if questions:
+        sim_report["issues"].append(f"[WARN] {check['label']}: {check['detail']}")
+        if sim_report.get("verdict") == "PASS":
+            sim_report["verdict"] = "WARN"
+
+
+def _read_slice_estimate(path_3mf: Path) -> Dict[str, float]:
+    """Read filament weight and print time from a sliced `.gcode.3mf`."""
+    out: Dict[str, float] = {}
+    try:
+        with zipfile.ZipFile(path_3mf) as zf:
+            root = ET.fromstring(zf.read("Metadata/slice_info.config"))
+        meta = {e.get("key"): e.get("value") for e in root.findall(".//plate/metadata")}
+        out["weight_g"] = round(float(meta["weight"]), 1)
+        out["prediction_min"] = round(float(meta["prediction"]) / 60.0, 1)
+    except (KeyError, TypeError, ValueError, OSError, zipfile.BadZipFile, ET.ParseError):
+        pass
+    return out
+
+
 def simulate_print_geometry(
     oriented_mesh: trimesh.Trimesh,
     orientation: Dict[str, Any],
     settings: Dict[str, Any],
+    *,
+    printer_context: Optional[Dict[str, Any]] = None,
+    part_filament: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Run an offline adaptive layer-by-layer FDM simulation and return `PASS | WARN | FAIL`."""
     bounds = oriented_mesh.bounds
@@ -311,7 +481,10 @@ def simulate_print_geometry(
     # 6. Thin wall reliability
     if thin_wall_mm is not None and thin_wall_mm < nozzle_mm * 1.1:
         t_status = "WARN"
-        t_detail = f"Detected thin wall ~{thin_wall_mm:.2f} mm (< {min_recommended_wall_mm:.2f} mm recommended for {nozzle_mm:.2f} mm nozzle)."
+        t_detail = (
+            f"Detected thin wall ~{thin_wall_mm:.2f} mm (< {min_recommended_wall_mm:.2f} mm recommended "
+            f"for {nozzle_mm:.2f} mm nozzle); consider a smaller nozzle or confirming wall strength."
+        )
     else:
         t_status = "PASS"
         t_detail = (
@@ -333,6 +506,56 @@ def simulate_print_geometry(
         o_status = "PASS"
         o_detail = f"Supports ({support_type}) cover {orientation['overhang_45_pct']:.1f}% overhang area and {islands} island(s)."
     _add_check("overhang_support", "Overhang Support Coverage", o_status, o_detail)
+
+    # 8. Bed adhesion & warping risk (thin-rim hollow covers, large PETG/ASA/ABS footprints)
+    bed_contact = float(orientation.get("bed_contact_mm2") or 0.0)
+    hull_area = float(orientation.get("hull_area_mm2") or 0.0)
+    bed_fill_ratio = (bed_contact / hull_area) if hull_area > 1.0 else 1.0
+    ext_xy = [float(x) for x in (orientation.get("extents_mm") or [0.0, 0.0, 0.0])[:2]]
+    max_xy = max(ext_xy) if ext_xy else 0.0
+    brim_type = str(settings.get("brim_type") or ("outer_only" if brim_mm > 0 else "no_brim"))
+    warp_mat = material in ("ABS", "ASA", "PETG", "PETG-CF")
+    if hull_area > 500.0 and bed_fill_ratio < 0.35 and brim_type != "outer_and_inner":
+        b_status = "WARN"
+        b_detail = (
+            f"Thin-rim/hollow bed contact ({bed_fill_ratio * 100:.0f}% of hull area) benefits from "
+            f"outer_and_inner brim (>=5 mm); currently {brim_type} ({brim_mm:.0f} mm)."
+        )
+    elif max_xy > 120.0 and warp_mat and brim_mm < 4.0:
+        b_status = "WARN"
+        b_detail = f"Large {max_xy:.0f} mm {material} footprint with only {brim_mm:.0f} mm brim risks corner warping."
+    else:
+        b_status = "PASS"
+        b_detail = f"Bed adhesion configured ({brim_type}, {brim_mm:.0f} mm brim; fill={bed_fill_ratio * 100:.0f}%)."
+    _add_check("bed_adhesion_warp", "Bed Adhesion & Warping", b_status, b_detail)
+
+    # 9. Extra support needs (build-plate-only risk on concave shells / high overhang % / weak angle)
+    oh60 = float(orientation.get("overhang_60_pct") or 0.0)
+    on_plate_only = bool(settings.get("support_on_build_plate_only", True))
+    sup_thresh = int(settings.get("support_threshold_deg") or 30)
+    if (oh60 > 8.0 or islands >= 2) and on_plate_only and support_type != "none":
+        es_status = "WARN"
+        es_detail = (
+            f"High steep overhangs ({oh60:.1f}% >60°) / {islands} island(s) with build-plate-only supports; "
+            "verify internal ledges do not need internal supports (support_on_build_plate_only=false)."
+        )
+    elif oh60 > 12.0 and support_type == "tree_slim" and sup_thresh > 32:
+        es_status = "WARN"
+        es_detail = (
+            f"Steep overhangs ({oh60:.1f}% >60°) with relaxed threshold ({sup_thresh}°) on tree_slim; "
+            "consider tightening to <=30° or tree_auto/normal_snug."
+        )
+    else:
+        es_status = "PASS"
+        es_detail = f"Support policy looks balanced (type={support_type}, threshold={sup_thresh}°, plate_only={on_plate_only})."
+    _add_check("extra_support_needs", "Extra Support Needs", es_status, es_detail)
+
+    # 10. Printer hardware & consumables readiness (filament slot, material, remaining %, installed nozzle)
+    decision_questions: List[str] = []
+    if printer_context:
+        decision_questions = printer_readiness_questions(settings, printer_context, part_filament, total_grams)
+        readiness = _readiness_check(decision_questions, printer_context)
+        _add_check(readiness["id"], readiness["label"], readiness["status"], readiness["detail"])
 
     statuses = [c["status"] for c in checks]
     if "FAIL" in statuses:
@@ -358,6 +581,7 @@ def simulate_print_geometry(
         "estimated_print_time_min": round(est_time_min, 1),
         "checks": checks,
         "issues": issues,
+        "decision_questions": decision_questions,
         "layer_samples": slabs[:: max(1, len(slabs) // 16)],
     }
 
@@ -421,6 +645,7 @@ def simulate_with_local_slicer_cli(
                     "slicer": prof["slicer_name"],
                     "sliced_bytes": out_3mf.stat().st_size,
                     "ok": True,
+                    **_read_slice_estimate(out_3mf),
                 }
             return {
                 "ran": True,

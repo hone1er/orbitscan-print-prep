@@ -28,8 +28,9 @@ from orientation_engine import (
     parse_bed_dims,
     solve_orientations,
 )
-from preview_renderer import render_orientation_preview
+from preview_renderer import render_orientation_comparison_sheet, render_orientation_preview
 from print_simulator import (
+    apply_slicer_estimate,
     detect_allowlisted_slicers,
     simulate_print_geometry,
     simulate_with_local_slicer_cli,
@@ -102,9 +103,9 @@ def _build_summary_text(
     lines = [
         f"Print Prep Verdict: {sim_report['verdict']} ({orientation['label']})",
         (
-            f"Settings: {settings['material']} · {settings['layer_height_mm']} mm · "
+            f"Settings: {settings['material']} · {settings.get('nozzle_mm', 0.4)} mm nozzle · {settings['layer_height_mm']} mm · "
             f"{settings['walls']} walls · {settings['infill_pct']}% {settings['infill_pattern']} · "
-            f"supports={settings['support_type']} · brim={settings['brim_mm']} mm"
+            f"supports={settings['support_type']} · brim={settings.get('brim_type', 'outer_only')}/{settings['brim_mm']} mm"
         ),
         (
             f"Metrics: wobble={orientation['wobble_risk']} (H/B {sim_report['effective_height_to_base']}), "
@@ -116,6 +117,8 @@ def _build_summary_text(
     if agent_info.get("used"):
         sk = f" w/ {agent_info['skill_used']}" if agent_info.get("skill_used") else ""
         lines.append(f"AI Advisor: applied refinements via {agent_info.get('provider')}{sk}.")
+    if settings.get("extra_support_notes"):
+        lines.append(f"Extra Support Notes: {settings['extra_support_notes']}")
     for issue in sim_report.get("issues", [])[:4]:
         lines.append(issue)
     return "\n".join(lines)
@@ -131,6 +134,7 @@ async def _run_optimization_pipeline(
     source_mesh_path: Optional[Path] = None,
     reference_photos: Optional[List[Dict[str, Any]]] = None,
     part_filament: Optional[Dict[str, Any]] = None,
+    printer_context: Optional[Dict[str, Any]] = None,
     override_note: str = "",
     progress_cb: Optional[Callable[[str, str], None]] = None,
 ) -> Dict[str, Any]:
@@ -145,6 +149,7 @@ async def _run_optimization_pipeline(
     quality_goal = str(fields.get("quality_goal") or "max_quality").lower()
     visible_faces = str(fields.get("visible_faces") or "auto").lower()
     nozzle_req = fields.get("nozzle_mm") if fields.get("nozzle_mm") not in (None, "") else "0.4"
+    nozzle_locked = str(nozzle_req).strip().lower() != "auto"
     raw_agent_mode = str(fields.get("agent_mode") or "").strip().lower()
     if not raw_agent_mode:
         if "use_agent" in fields:
@@ -183,6 +188,13 @@ async def _run_optimization_pipeline(
 
     preview_name = "orientation_preview.png"
     preview_path = _safe_within(jdir, jdir / preview_name)
+    comparison_name = "orientation_comparison.png"
+    comparison_path = _safe_within(jdir, jdir / comparison_name)
+    try:
+        await asyncio.to_thread(render_orientation_comparison_sheet, mesh, candidates[:4], comparison_path)
+    except Exception:
+        pass
+
     agent_info: Dict[str, Any] = {
         "used": False,
         "via": "none",
@@ -190,15 +202,49 @@ async def _run_optimization_pipeline(
         "files_provided": [],
         "reason": "deterministic_only mode",
         "overrides": {},
+        "needs_user_decision": False,
+        "user_questions": [],
     }
     if raw_agent_mode in ("inherit_studio", "custom_override"):
-        _report("Consulting AI advisor", "Requesting orientation & slicer tuning advice...")
-        base_oriented = await asyncio.to_thread(apply_orientation, mesh, candidates[chosen_idx])
-        pre_sim = await asyncio.to_thread(simulate_print_geometry, base_oriented, candidates[chosen_idx], settings)
-        try:
-            await asyncio.to_thread(render_orientation_preview, base_oriented, candidates[chosen_idx], settings, pre_sim, preview_path)
-        except Exception:
-            pass
+        _report("Consulting AI advisor", "Comparing top orientations & requesting slicer tuning advice...")
+        candidate_sims: List[Dict[str, Any]] = []
+        pre_sim: Dict[str, Any] = {}
+        for ci, cand in enumerate(candidates[:4]):
+            cand_mesh = await asyncio.to_thread(apply_orientation, mesh, cand)
+            cand_settings = recommend_slicer_settings(
+                cand,
+                material=material,
+                quality_goal=quality_goal,
+                nozzle_mm=nozzle_req,
+                notes=install_notes,
+                part_filament=pf,
+            )
+            csim = await asyncio.to_thread(
+                simulate_print_geometry,
+                cand_mesh,
+                cand,
+                cand_settings,
+                printer_context=printer_context,
+                part_filament=pf,
+            )
+            if ci == 0:
+                pre_sim = csim
+                try:
+                    await asyncio.to_thread(render_orientation_preview, cand_mesh, cand, cand_settings, pre_sim, preview_path)
+                except Exception:
+                    pass
+            candidate_sims.append({
+                "index": ci,
+                "label": cand["label"],
+                "verdict": csim["verdict"],
+                "effective_height_to_base": csim["effective_height_to_base"],
+                "support_waste_pct": csim["support_waste_pct"],
+                "estimated_total_grams": csim["estimated_total_grams"],
+                "estimated_print_time_min": csim["estimated_print_time_min"],
+                "cosmetic_support_pct": cand["cosmetic_support_pct"],
+                "issues": csim["issues"],
+            })
+
         agent_info = await consult_workflow_agent(
             candidates=candidates,
             current_settings=settings,
@@ -208,9 +254,13 @@ async def _run_optimization_pipeline(
             studio_advisor=studio_advisor,
             source_mesh_path=source_mesh_path,
             preview_image_path=preview_path if preview_path.is_file() else None,
+            comparison_image_path=comparison_path if comparison_path.is_file() else None,
             reference_photos=reference_photos,
             part_filament=pf,
             pre_simulation=pre_sim,
+            candidate_simulations=candidate_sims,
+            nozzle_locked=nozzle_locked,
+            printer_context=printer_context,
         )
         ov = agent_info.get("overrides") or {}
         if "visible_faces" in ov and ov["visible_faces"] != eff_vis:
@@ -222,6 +272,7 @@ async def _run_optimization_pipeline(
                 install_notes=install_notes,
                 quality_goal=quality_goal,
             )
+        eff_nozzle_for_recalc = nozzle_req if nozzle_locked else ov.get("nozzle_mm", nozzle_req)
         if "rotation_deg" in ov:
             bed_dims = parse_bed_dims(printer_preset)
             vis_mask = _compute_visible_face_mask(np.asarray(mesh.face_normals, dtype=np.float64), eff_vis)
@@ -239,7 +290,7 @@ async def _run_optimization_pipeline(
                 candidates[chosen_idx],
                 material=material,
                 quality_goal=quality_goal,
-                nozzle_mm=ov.get("nozzle_mm", nozzle_req),
+                nozzle_mm=eff_nozzle_for_recalc,
                 notes=install_notes,
                 part_filament=pf,
             )
@@ -249,7 +300,7 @@ async def _run_optimization_pipeline(
                 candidates[chosen_idx],
                 material=material,
                 quality_goal=quality_goal,
-                nozzle_mm=ov.get("nozzle_mm", nozzle_req),
+                nozzle_mm=eff_nozzle_for_recalc,
                 notes=install_notes,
                 part_filament=pf,
             )
@@ -263,21 +314,37 @@ async def _run_optimization_pipeline(
             "support_on_build_plate_only",
             "support_top_z_mm",
             "support_interface_layers",
+            "brim_type",
             "brim_mm",
             "layer_height_mm",
             "outer_wall_speed_mm_s",
             "tall_part_accel_cap_mm_s2",
             "elephant_foot_comp_mm",
+            "extra_support_notes",
+            "orientation_comparison_notes",
         ):
+            if k == "nozzle_mm" and nozzle_locked:
+                continue
             if k in ov:
                 settings[k] = ov[k]
+        if int(settings.get("brim_mm") or 0) <= 0:
+            settings["brim_type"] = "no_brim"
+        elif settings.get("brim_type") not in ("outer_only", "outer_and_inner"):
+            settings["brim_type"] = "outer_only"
 
     tuning_log: List[str] = []
     _report("Simulating printability", "Running geometric layer simulation...")
     oriented_mesh = await asyncio.to_thread(apply_orientation, mesh, candidates[chosen_idx])
     sim_report: Dict[str, Any]
     if do_simulate:
-        sim_report = await asyncio.to_thread(simulate_print_geometry, oriented_mesh, candidates[chosen_idx], settings)
+        sim_report = await asyncio.to_thread(
+            simulate_print_geometry,
+            oriented_mesh,
+            candidates[chosen_idx],
+            settings,
+            printer_context=printer_context,
+            part_filament=pf,
+        )
         for _pass in range(2):
             if sim_report["verdict"] == "PASS":
                 break
@@ -294,7 +361,14 @@ async def _run_optimization_pipeline(
             chosen_idx = next_idx
             settings = next_settings
             oriented_mesh = await asyncio.to_thread(apply_orientation, mesh, candidates[chosen_idx])
-            sim_report = await asyncio.to_thread(simulate_print_geometry, oriented_mesh, candidates[chosen_idx], settings)
+            sim_report = await asyncio.to_thread(
+                simulate_print_geometry,
+                oriented_mesh,
+                candidates[chosen_idx],
+                settings,
+                printer_context=printer_context,
+                part_filament=pf,
+            )
     else:
         sim_report = {
             "engine": "skipped",
@@ -305,6 +379,7 @@ async def _run_optimization_pipeline(
             "estimated_print_time_min": 0.0,
             "checks": [],
             "issues": [] if candidates[chosen_idx]["fits_bed"] else ["[FAIL] Part exceeds bed dimensions."],
+            "decision_questions": [],
         }
 
     chosen = candidates[chosen_idx]
@@ -330,6 +405,7 @@ async def _run_optimization_pipeline(
     else:
         slicer_cli_check = {"ran": False}
     sim_report["slicer_cli_check"] = slicer_cli_check
+    apply_slicer_estimate(sim_report, slicer_cli_check, settings, printer_context, pf)
 
     plan = {
         "orientation_selected": chosen,
@@ -364,13 +440,18 @@ async def _run_optimization_pipeline(
     await asyncio.to_thread(sim_path.write_text, json.dumps(sim_report, indent=2) + "\n", encoding="utf-8")
 
     artifacts = []
-    for name, kind in (
+    art_entries = [
         (threemf_name, "mesh"),
         (stl_name, "mesh"),
         (preview_name, "image"),
+    ]
+    if comparison_path.is_file():
+        art_entries.append((comparison_name, "image"))
+    art_entries.extend([
         (plan_name, "report"),
         (sim_name, "report"),
-    ):
+    ])
+    for name, kind in art_entries:
         fp = jdir / name
         artifacts.append({
             "name": name,
@@ -380,7 +461,24 @@ async def _run_optimization_pipeline(
         })
 
     verdict = str(sim_report["verdict"])
-    should_pause = (verdict == "FAIL") or (pause_on_warn and verdict == "WARN")
+    open_questions: List[str] = []
+    for q in sim_report.get("decision_questions") or []:
+        qs = str(q).strip()
+        if qs and qs not in open_questions:
+            open_questions.append(qs)
+    if agent_info.get("needs_user_decision"):
+        fallback_q = str((agent_info.get("overrides") or {}).get("note") or "").strip()
+        for q in agent_info.get("user_questions") or [
+            f"The print advisor needs your decision. {fallback_q} Reply with instructions or 'approve' to continue.".replace("  ", " ")
+        ]:
+            qs = str(q).strip()
+            if qs and qs not in open_questions:
+                open_questions.append(qs)
+    if (verdict == "FAIL") or (pause_on_warn and verdict == "WARN"):
+        sim_q = f"Print simulation returned {verdict}. Reply 'approve' to proceed anyway or provide orientation/support notes to re-run."
+        if sim_q not in open_questions:
+            open_questions.append(sim_q)
+    should_pause = bool(open_questions)
     summary_text = _build_summary_text(chosen, settings, sim_report, agent_info)
 
     outputs = {
@@ -389,16 +487,20 @@ async def _run_optimization_pipeline(
         "print_plan": plan_name,
         "simulation_report": sim_name,
         "orientation_preview": preview_name,
+        "orientation_comparison": comparison_name if comparison_path.is_file() else "",
         "material": str(settings["material"]),
         "filament_name": str(settings.get("filament_name") or pf.get("filament_name") or ""),
         "filament_id": str(settings.get("filament_id") or pf.get("filament_id") or ""),
         "filament_slot": str(settings.get("filament_slot") or pf.get("filament_slot") or ""),
+        "operator_filament_slot": str(pf.get("filament_slot") or "") if pf.get("operator_selected") else "",
         "nozzle_mm": str(settings["nozzle_mm"]),
         "layer_height_mm": str(settings["layer_height_mm"]),
         "walls": str(settings["walls"]),
         "infill_pct": str(settings["infill_pct"]),
         "infill_pattern": str(settings["infill_pattern"]),
         "support_type": str(settings["support_type"]),
+        "extra_support_notes": str(settings.get("extra_support_notes") or ""),
+        "brim_type": str(settings.get("brim_type") or ("outer_only" if int(settings.get("brim_mm") or 0) > 0 else "no_brim")),
         "brim_mm": str(settings["brim_mm"]),
         "configured_3mf_engine": str(export_meta.get("engine") or "embedded_project_settings"),
         "skill_used": str(agent_info.get("skill_used") or ""),
@@ -412,11 +514,7 @@ async def _run_optimization_pipeline(
     return {
         "status": "waiting_input" if should_pause else "completed",
         "needs_reply": should_pause,
-        "open_questions": (
-            [f"Print simulation returned {verdict}. Reply 'approve' to proceed anyway or provide orientation/support notes to re-run."]
-            if should_pause
-            else []
-        ),
+        "open_questions": open_questions,
         "outputs": outputs,
         "plan": plan,
         "simulation": sim_report,
@@ -529,6 +627,7 @@ async def run_job(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
     stem = re.sub(r"[^A-Za-z0-9_-]+", "_", source_mesh_path.stem.replace("input_", "")).strip("_") or "part"
     studio_advisor = payload.get("studio_advisor") if isinstance(payload.get("studio_advisor"), dict) else None
     reference_photos = payload.get("reference_photos") if isinstance(payload.get("reference_photos"), list) else None
+    printer_context = payload.get("printer_context") if isinstance(payload.get("printer_context"), dict) else None
     part_filament: Dict[str, Any] = dict(payload.get("part_filament")) if isinstance(payload.get("part_filament"), dict) else {}
     if not part_filament.get("material"):
         part_filament["material"] = str(payload.get("material") or fields.get("material") or "PETG")
@@ -553,6 +652,7 @@ async def run_job(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
         "_stem": stem,
         "_fields": dict(fields),
         "_part_filament": part_filament,
+        "_printer_context": printer_context,
         "_reference_photos": reference_photos,
         "_studio_advisor": studio_advisor,
     }
@@ -568,6 +668,7 @@ async def run_job(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
             source_mesh_path=source_mesh_path,
             reference_photos=reference_photos,
             part_filament=part_filament,
+            printer_context=printer_context,
         )
     )
     return {
@@ -593,6 +694,7 @@ async def _execute_job_background(
     source_mesh_path: Optional[Path] = None,
     reference_photos: Optional[List[Dict[str, Any]]] = None,
     part_filament: Optional[Dict[str, Any]] = None,
+    printer_context: Optional[Dict[str, Any]] = None,
     override_note: str = "",
 ) -> None:
     job = _JOBS.get(job_id)
@@ -617,6 +719,7 @@ async def _execute_job_background(
             source_mesh_path=source_mesh_path,
             reference_photos=reference_photos,
             part_filament=part_filament,
+            printer_context=printer_context,
             override_note=override_note,
             progress_cb=_on_progress,
         )
@@ -662,6 +765,22 @@ async def get_job(job_id: str) -> Dict[str, Any]:
     return {k: v for k, v in job.items() if not k.startswith("_")}
 
 
+_NOZZLE_REPLY_RES = (
+    re.compile(r"\b(0\.[2468])\s*(?:mm)?\s+nozzle\b", re.I),
+    re.compile(r"\bnozzle\s+(?:to\s+|is\s+|size\s+|=\s*)?(0\.[2468])(?!\d)", re.I),
+    re.compile(r"\buse\s+(?:the\s+|a\s+)?(0\.[2468])\s*mm(?=\s*(?:$|[.,;!]|and\b|with\b))", re.I),
+)
+
+
+def _nozzle_from_reply(msg: str) -> str:
+    """Read an explicit nozzle choice; layer heights and gaps given in mm must never change it."""
+    for pattern in _NOZZLE_REPLY_RES:
+        match = pattern.search(msg)
+        if match:
+            return match.group(1)
+    return ""
+
+
 @app.post("/jobs/{job_id}/reply")
 async def reply_job(job_id: str, payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
     if not _SAFE_JOB_ID_RE.match(str(job_id or "")):
@@ -689,10 +808,44 @@ async def reply_job(job_id: str, payload: Dict[str, Any] = Body(...)) -> Dict[st
         job["updated_at"] = _now_iso()
         return {"ok": True, "job_id": job_id, "status": "completed", "outputs": outputs}
 
-    # Otherwise re-run optimization asynchronously using operator notes
+    # Otherwise re-run optimization asynchronously using operator notes & inline commands
     jdir = _safe_within(JOBS_DIR, JOBS_DIR / job_id)
     src_path = _safe_within(jdir, jdir / str(job.get("_source_mesh") or ""))
     mesh = await asyncio.to_thread(_load_mesh_from_file, src_path)
+    reply_fields = dict(job.get("_fields") or {})
+    reply_pf = dict(job.get("_part_filament") or {})
+    if isinstance(payload.get("printer_context"), dict):
+        job["_printer_context"] = payload["printer_context"]
+    pctx = job.get("_printer_context") if isinstance(job.get("_printer_context"), dict) else None
+
+    nozzle_reply = _nozzle_from_reply(msg)
+    if nozzle_reply:
+        reply_fields["nozzle_mm"] = nozzle_reply
+
+    if pctx and isinstance(pctx.get("synced_filaments"), list):
+        msg_low = msg.lower()
+        for tray in pctx["synced_filaments"]:
+            if not isinstance(tray, dict):
+                continue
+            s_key = str(tray.get("slot_key") or "").strip()
+            s_lbl = str(tray.get("slot_label") or "").strip()
+            if (s_key and s_key.lower() in msg_low) or (
+                s_lbl and re.search(rf"\b{re.escape(s_lbl)}\b", msg, re.I)
+            ):
+                reply_pf.update({
+                    "filament_slot": s_key,
+                    "slot_label": s_lbl,
+                    "material": str(tray.get("material") or reply_pf.get("material") or "PETG"),
+                    "filament_name": str(tray.get("filament_name") or ""),
+                    "filament_id": str(tray.get("filament_id") or ""),
+                    "color_hex": str(tray.get("color_hex") or ""),
+                    "operator_selected": True,
+                })
+                break
+
+    job["_fields"] = reply_fields
+    job["_part_filament"] = reply_pf
+
     reply_advisor = (
         payload.get("studio_advisor")
         if isinstance(payload.get("studio_advisor"), dict)
@@ -714,11 +867,12 @@ async def reply_job(job_id: str, payload: Dict[str, Any] = Body(...)) -> Dict[st
             mesh,
             stem=str(job.get("_stem") or "part"),
             jdir=jdir,
-            fields=dict(job.get("_fields") or {}),
+            fields=reply_fields,
             studio_advisor=reply_advisor,
             source_mesh_path=src_path,
             reference_photos=job.get("_reference_photos"),
-            part_filament=job.get("_part_filament"),
+            part_filament=reply_pf,
+            printer_context=pctx,
             override_note=msg,
         )
     )

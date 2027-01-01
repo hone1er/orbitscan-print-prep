@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Tuple
 
 VALID_INFILL_PATTERNS = ("gyroid", "cubic", "adaptive_cubic", "rectilinear")
 VALID_SUPPORT_TYPES = ("none", "tree_slim", "tree_auto", "tree_strong", "normal_snug")
+VALID_BRIM_TYPES = ("no_brim", "outer_only", "outer_and_inner")
 VALID_LAYER_HEIGHTS = ("0.12", "0.16", "0.20", "0.24", "0.28")
 VALID_NOZZLES = (0.2, 0.4, 0.6, 0.8)
 
@@ -137,7 +138,12 @@ def recommend_slicer_settings(
         support_type = "tree_slim"
         support_threshold_deg = 30
 
-    # Brim width for tall / narrow-base / warping materials
+    # Brim width & type for tall / narrow-base / thin-rim hollow shells / warping materials
+    ext_xy = [float(x) for x in (orientation.get("extents_mm") or [0.0, 0.0, 0.0])[:2]]
+    max_xy = max(ext_xy) if ext_xy else 0.0
+    hull_area = float(orientation.get("hull_area_mm2") or 0.0)
+    bed_fill_ratio = (bed_contact / hull_area) if hull_area > 1.0 else 1.0
+
     brim_mm = 0
     if wobble_risk == "high" or h_to_b >= 4.0:
         brim_mm = 10
@@ -145,6 +151,16 @@ def recommend_slicer_settings(
         brim_mm = 6
     elif bed_contact < 600.0 or mat in ("PETG", "PETG-CF"):
         brim_mm = 4
+    if brim_mm == 0 and max_xy > 120.0 and mat in ("PETG", "PETG-CF", "ASA", "ABS"):
+        brim_mm = 4
+
+    if brim_mm > 0 and hull_area > 500.0 and bed_fill_ratio < 0.35:
+        brim_type = "outer_and_inner"
+        brim_mm = max(brim_mm, 5)
+    elif brim_mm > 0:
+        brim_type = "outer_only"
+    else:
+        brim_type = "no_brim"
 
     outer_speed = int(mat_info["outer_wall_speed"])
     if goal == "max_quality":
@@ -181,6 +197,7 @@ def recommend_slicer_settings(
         "support_on_build_plate_only": cosmetic > 0.5 or support_type.startswith("tree_"),
         "support_top_z_mm": round(float(mat_info["support_top_z_mm"]), 2),
         "support_interface_layers": int(mat_info["interface_layers"]),
+        "brim_type": brim_type,
         "brim_mm": int(brim_mm),
         "outer_wall_speed_mm_s": int(outer_speed),
         "tall_part_accel_cap_mm_s2": int(accel_cap),
@@ -242,6 +259,8 @@ def tune_settings_from_simulation(
                 actions.append(f"Switched orientation to {candidates[next_idx]['label']} (H/B {cur_hb:.2f} -> {alt_hb:.2f}).")
         if int(updated["brim_mm"]) < 10:
             updated["brim_mm"] = min(10, int(updated["brim_mm"]) + 4)
+            if updated.get("brim_type") not in ("outer_only", "outer_and_inner"):
+                updated["brim_type"] = "outer_only"
             actions.append(f"Widened brim to {updated['brim_mm']} mm to stabilize tall part.")
         if updated["support_type"] in ("none", "tree_slim", "tree_auto"):
             updated["support_type"] = "tree_strong"
@@ -279,5 +298,10 @@ def tune_settings_from_simulation(
                 next_idx = alt_i
                 actions.append(f"Rotated to {alt['label']} to move supports off visible cosmetic faces.")
                 break
+
+    if int(updated.get("brim_mm") or 0) <= 0:
+        updated["brim_type"] = "no_brim"
+    elif updated.get("brim_type") not in ("outer_only", "outer_and_inner"):
+        updated["brim_type"] = "outer_only"
 
     return next_idx, updated, actions
