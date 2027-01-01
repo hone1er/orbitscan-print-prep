@@ -1112,3 +1112,20 @@ def test_tuner_never_trades_the_outside_surface_for_less_waste() -> None:
     cands[1]["cosmetic_support_pct"] = 0.4
     assert slicer_advisor.tune_settings_from_simulation(settings, sim, cands, 0)[0] == 1
     assert slicer_advisor.tune_settings_from_simulation(settings, sim, cands, 0, orientation_chosen=True)[0] == 0
+
+
+def test_waste_tuning_keeps_the_support_type_the_advisor_chose() -> None:
+    settings = {"support_type": "tree_auto", "walls": 4, "brim_mm": 6}
+    sim = {"checks": [{"id": "support_waste", "status": "WARN"}]}
+    cands = [{"label": "a", "cosmetic_support_pct": 1.0, "support_waste_pct": 65.0, "height_to_base_ratio": 0.3}]
+    _, tuned, _ = slicer_advisor.tune_settings_from_simulation(settings, sim, cands, 0)
+    assert tuned["support_type"] == "tree_slim"
+    _, kept, actions = slicer_advisor.tune_settings_from_simulation(settings, sim, cands, 0, support_chosen=True)
+    assert kept["support_type"] == "tree_auto" and not actions
+
+
+def test_one_question_per_spool_slot() -> None:
+    asked = ["Slot A4 on H2C holds a spool, but the printer does not know its type. Reply 'use A1' to switch."]
+    assert server._asks_about_same_slot("Is the A4 spool PETG, or should I use A3?", asked)
+    assert not server._asks_about_same_slot("Is A2 dry enough?", asked)
+    assert not server._asks_about_same_slot("Should the vents face up?", asked)

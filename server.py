@@ -422,6 +422,7 @@ async def _run_optimization_pipeline(
                 candidates,
                 chosen_idx,
                 orientation_chosen=orientation_chosen,
+                support_chosen="support_type" in (agent_info.get("overrides") or {}),
             )
             if not actions:
                 break
@@ -540,7 +541,8 @@ async def _run_optimization_pipeline(
             f"The print advisor needs your decision. {fallback_q} Reply with instructions or 'approve' to continue.".replace("  ", " ")
         ]:
             qs = str(q).strip()
-            if qs and qs not in open_questions:
+            # The advisor often repeats a spool question the printer check already asks.
+            if qs and qs not in open_questions and not _asks_about_same_slot(qs, open_questions):
                 open_questions.append(qs)
     if (verdict == "FAIL") or (pause_on_warn and verdict == "WARN"):
         sim_q = f"Print simulation returned {verdict}. Reply 'approve' to proceed anyway or provide orientation/support notes to re-run."
@@ -848,6 +850,17 @@ def _nozzle_from_reply(msg: str) -> str:
         if match:
             return match.group(1)
     return ""
+
+
+_SLOT_LABEL_RE = re.compile(r"\b(?:[A-H][1-4]|HT\d)\b")
+
+
+def _asks_about_same_slot(question: str, asked: List[str]) -> bool:
+    """True when both questions are about the same spool slot (the first one each of them names)."""
+    slot = _SLOT_LABEL_RE.search(question)
+    return slot is not None and any(
+        (m := _SLOT_LABEL_RE.search(q)) is not None and m.group() == slot.group() for q in asked
+    )
 
 
 @app.post("/jobs/{job_id}/reply")

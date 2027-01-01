@@ -243,6 +243,7 @@ def tune_settings_from_simulation(
     current_idx: int,
     *,
     orientation_chosen: bool = False,
+    support_chosen: bool = False,
 ) -> Tuple[int, Dict[str, Any], List[str]]:
     """Iteratively adjust orientation/settings when simulation detects wobble, waste, or cosmetic risk."""
     updated = dict(settings)
@@ -288,7 +289,7 @@ def tune_settings_from_simulation(
             if alt_w + 5.0 < cur_w and next_idx == current_idx:
                 next_idx = current_idx + 1
                 actions.append(f"Switched to {candidates[next_idx]['label']} to cut support waste ({cur_w:.1f}% -> {alt_w:.1f}%).")
-        if updated["support_type"] in ("tree_auto", "normal_snug"):
+        if updated["support_type"] in ("tree_auto", "normal_snug") and not support_chosen:
             updated["support_type"] = "tree_slim"
             actions.append("Switched to tree_slim supports to trim waste.")
 

@@ -226,7 +226,7 @@ def printer_readiness_questions(
                 if req_slot in unidentified:
                     q = (
                         f"Slot {unidentified[req_slot]} on {p_name} holds a spool, but the printer does not know its filament type. "
-                        f"Reply 'approve' if it is {material}, or 'use {hint_slot}' to switch. Identified spools: {avail}."
+                        f"Reply 'approve' if it is {material} with at least {needed_grams * 1.15:.0f} g left, or 'use {hint_slot}' to switch. Identified spools: {avail}."
                     )
                 else:
                     q = (
@@ -457,10 +457,10 @@ def simulate_print_geometry(
     waste_fail_pct = 75.0 if (part_grams < 80.0 and cos_pct <= 5.0 and stab_status == "PASS") else 45.0
     if waste_pct > waste_fail_pct:
         w_status = "FAIL"
-        w_detail = f"Excessive support waste ({waste_pct:.1f}% of filament, {support_grams:.1f} g)."
+        w_detail = f"Excessive support waste (roughly {waste_pct:.0f}% of the filament, estimated from the shape)."
     elif waste_pct > 28.0:
         w_status = "WARN"
-        w_detail = f"Elevated support waste ({waste_pct:.1f}% of filament, {support_grams:.1f} g)."
+        w_detail = f"Elevated support waste (roughly {waste_pct:.0f}% of the filament, estimated from the shape)."
     else:
         w_status = "PASS"
         w_detail = f"Support filament share {waste_pct:.1f}% ({support_grams:.1f} g supports / {part_grams:.1f} g part)."
