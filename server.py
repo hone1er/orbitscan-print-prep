@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import html
 import json
@@ -11,7 +12,7 @@ import re
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Set
 
 import numpy as np
 import trimesh
@@ -46,6 +47,18 @@ _SAFE_JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 app = FastAPI(title="OrbitScan Print Prep, Orientation & Simulation", version="0.2.0")
 _JOBS: Dict[str, Dict[str, Any]] = {}
+_BG_TASKS: Set[asyncio.Task[Any]] = set()
+
+
+def _public_job(job: Dict[str, Any]) -> Dict[str, Any]:
+    return {k: v for k, v in job.items() if not k.startswith("_")}
+
+
+def _spawn_background_task(coro: Any) -> asyncio.Task[Any]:
+    task = asyncio.create_task(coro)
+    _BG_TASKS.add(task)
+    task.add_done_callback(_BG_TASKS.discard)
+    return task
 
 
 def _now_iso() -> str:
@@ -119,7 +132,12 @@ async def _run_optimization_pipeline(
     reference_photos: Optional[List[Dict[str, Any]]] = None,
     part_filament: Optional[Dict[str, Any]] = None,
     override_note: str = "",
+    progress_cb: Optional[Callable[[str, str], None]] = None,
 ) -> Dict[str, Any]:
+    def _report(stage: str, msg: str) -> None:
+        if progress_cb is not None:
+            progress_cb(stage, msg)
+
     printer_preset = str(fields.get("printer_preset") or "Bambu Lab H2D / H2C (325x320)")
     pf = dict(part_filament) if isinstance(part_filament, dict) else {}
     material = str(pf.get("material") or fields.get("material") or "PETG").upper()
@@ -141,7 +159,9 @@ async def _run_optimization_pipeline(
         p for p in (str(fields.get("install_notes") or "").strip(), override_note.strip()) if p
     )
 
-    eff_vis, candidates = solve_orientations(
+    _report("Evaluating orientations", "Scoring part orientations for cosmetic faces and stability...")
+    eff_vis, candidates = await asyncio.to_thread(
+        solve_orientations,
         mesh,
         printer_preset=printer_preset,
         visible_faces=visible_faces,
@@ -172,10 +192,11 @@ async def _run_optimization_pipeline(
         "overrides": {},
     }
     if raw_agent_mode in ("inherit_studio", "custom_override"):
-        base_oriented = apply_orientation(mesh, candidates[chosen_idx])
-        pre_sim = simulate_print_geometry(base_oriented, candidates[chosen_idx], settings)
+        _report("Consulting AI advisor", "Requesting orientation & slicer tuning advice...")
+        base_oriented = await asyncio.to_thread(apply_orientation, mesh, candidates[chosen_idx])
+        pre_sim = await asyncio.to_thread(simulate_print_geometry, base_oriented, candidates[chosen_idx], settings)
         try:
-            render_orientation_preview(base_oriented, candidates[chosen_idx], settings, pre_sim, preview_path)
+            await asyncio.to_thread(render_orientation_preview, base_oriented, candidates[chosen_idx], settings, pre_sim, preview_path)
         except Exception:
             pass
         agent_info = await consult_workflow_agent(
@@ -193,7 +214,8 @@ async def _run_optimization_pipeline(
         )
         ov = agent_info.get("overrides") or {}
         if "visible_faces" in ov and ov["visible_faces"] != eff_vis:
-            eff_vis, candidates = solve_orientations(
+            eff_vis, candidates = await asyncio.to_thread(
+                solve_orientations,
                 mesh,
                 printer_preset=printer_preset,
                 visible_faces=ov["visible_faces"],
@@ -203,7 +225,8 @@ async def _run_optimization_pipeline(
         if "rotation_deg" in ov:
             bed_dims = parse_bed_dims(printer_preset)
             vis_mask = _compute_visible_face_mask(np.asarray(mesh.face_normals, dtype=np.float64), eff_vis)
-            custom_cand = evaluate_custom_euler_orientation(
+            custom_cand = await asyncio.to_thread(
+                evaluate_custom_euler_orientation,
                 mesh,
                 ov["rotation_deg"],
                 bed_dims_mm=bed_dims,
@@ -250,23 +273,28 @@ async def _run_optimization_pipeline(
                 settings[k] = ov[k]
 
     tuning_log: List[str] = []
-    oriented_mesh = apply_orientation(mesh, candidates[chosen_idx])
+    _report("Simulating printability", "Running geometric layer simulation...")
+    oriented_mesh = await asyncio.to_thread(apply_orientation, mesh, candidates[chosen_idx])
     sim_report: Dict[str, Any]
     if do_simulate:
-        sim_report = simulate_print_geometry(oriented_mesh, candidates[chosen_idx], settings)
+        sim_report = await asyncio.to_thread(simulate_print_geometry, oriented_mesh, candidates[chosen_idx], settings)
         for _pass in range(2):
             if sim_report["verdict"] == "PASS":
                 break
-            next_idx, next_settings, actions = tune_settings_from_simulation(
-                settings, sim_report, candidates, chosen_idx
+            next_idx, next_settings, actions = await asyncio.to_thread(
+                tune_settings_from_simulation,
+                settings,
+                sim_report,
+                candidates,
+                chosen_idx,
             )
             if not actions:
                 break
             tuning_log.extend(actions)
             chosen_idx = next_idx
             settings = next_settings
-            oriented_mesh = apply_orientation(mesh, candidates[chosen_idx])
-            sim_report = simulate_print_geometry(oriented_mesh, candidates[chosen_idx], settings)
+            oriented_mesh = await asyncio.to_thread(apply_orientation, mesh, candidates[chosen_idx])
+            sim_report = await asyncio.to_thread(simulate_print_geometry, oriented_mesh, candidates[chosen_idx], settings)
     else:
         sim_report = {
             "engine": "skipped",
@@ -287,9 +315,20 @@ async def _run_optimization_pipeline(
     sim_name = "simulation_report.json"
 
     stl_path = _safe_within(jdir, jdir / stl_name)
-    oriented_mesh.export(str(stl_path))
+    await asyncio.to_thread(oriented_mesh.export, str(stl_path))
 
-    slicer_cli_check = simulate_with_local_slicer_cli(stl_path, jdir) if do_simulate else {"ran": False}
+    if do_simulate:
+        _report("Slicer CLI dry-run", "Checking sliceability with local slicer CLI...")
+        slicer_cli_check = await asyncio.to_thread(
+            simulate_with_local_slicer_cli,
+            stl_path,
+            jdir,
+            settings=settings,
+            printer_preset=printer_preset,
+            part_filament=pf,
+        )
+    else:
+        slicer_cli_check = {"ran": False}
     sim_report["slicer_cli_check"] = slicer_cli_check
 
     plan = {
@@ -302,8 +341,10 @@ async def _run_optimization_pipeline(
         "readiness_verdict": sim_report["verdict"],
     }
 
+    _report("Exporting configured 3MF", "Building slicer-ready .3mf archive...")
     threemf_path = _safe_within(jdir, jdir / threemf_name)
-    export_meta = export_configured_3mf(
+    export_meta = await asyncio.to_thread(
+        export_configured_3mf,
         oriented_mesh,
         stl_path,
         threemf_path,
@@ -314,13 +355,13 @@ async def _run_optimization_pipeline(
     )
     plan["configured_3mf"] = export_meta
 
-    render_orientation_preview(oriented_mesh, chosen, settings, sim_report, preview_path)
+    await asyncio.to_thread(render_orientation_preview, oriented_mesh, chosen, settings, sim_report, preview_path)
 
     plan_path = _safe_within(jdir, jdir / plan_name)
-    plan_path.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
+    await asyncio.to_thread(plan_path.write_text, json.dumps(plan, indent=2) + "\n", encoding="utf-8")
 
     sim_path = _safe_within(jdir, jdir / sim_name)
-    sim_path.write_text(json.dumps(sim_report, indent=2) + "\n", encoding="utf-8")
+    await asyncio.to_thread(sim_path.write_text, json.dumps(sim_report, indent=2) + "\n", encoding="utf-8")
 
     artifacts = []
     for name, kind in (
@@ -481,7 +522,7 @@ async def run_job(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
         source_mesh_path = dst
 
     try:
-        mesh = _load_mesh_from_file(source_mesh_path)
+        mesh = await asyncio.to_thread(_load_mesh_from_file, source_mesh_path)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Could not parse 3D mesh: {exc}") from exc
 
@@ -494,32 +535,20 @@ async def run_job(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
     if not part_filament.get("filament_slot") and (payload.get("filament_slot") or fields.get("filament_slot")):
         part_filament["filament_slot"] = str(payload.get("filament_slot") or fields.get("filament_slot") or "")
 
-    res = await _run_optimization_pipeline(
-        mesh,
-        stem=stem,
-        jdir=jdir,
-        fields=fields,
-        studio_advisor=studio_advisor,
-        source_mesh_path=source_mesh_path,
-        reference_photos=reference_photos,
-        part_filament=part_filament,
-    )
-
-    job = {
+    now = _now_iso()
+    job: Dict[str, Any] = {
         "job_id": job_id,
         "title": title,
-        "status": res["status"],
-        "stage": f"Simulation {res['outputs']['readiness_verdict']}",
-        "created_at": _now_iso(),
-        "updated_at": _now_iso(),
-        "message": res["summary_text"].splitlines()[0],
-        "needs_reply": res["needs_reply"],
-        "open_questions": res["open_questions"],
-        "outputs": res["outputs"],
-        "plan": res["plan"],
-        "simulation": res["simulation"],
-        "messages": [{"role": "assistant", "text": res["summary_text"]}],
-        "artifacts": res["artifacts"],
+        "status": "queued",
+        "stage": "Queued",
+        "created_at": now,
+        "updated_at": now,
+        "message": "Print prep queued — optimizing orientation & slicer settings...",
+        "needs_reply": False,
+        "open_questions": [],
+        "outputs": {},
+        "messages": [],
+        "artifacts": [],
         "_source_mesh": source_mesh_path.name,
         "_stem": stem,
         "_fields": dict(fields),
@@ -527,16 +556,93 @@ async def run_job(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
         "_reference_photos": reference_photos,
     }
     _JOBS[job_id] = job
+    _spawn_background_task(
+        _execute_job_background(
+            job_id,
+            mesh,
+            stem=stem,
+            jdir=jdir,
+            fields=dict(fields),
+            studio_advisor=studio_advisor,
+            source_mesh_path=source_mesh_path,
+            reference_photos=reference_photos,
+            part_filament=part_filament,
+        )
+    )
     return {
         "ok": True,
         "job_id": job_id,
-        "status": job["status"],
+        "status": "queued",
         "message": job["message"],
-        "needs_reply": job["needs_reply"],
-        "open_questions": job["open_questions"],
-        "outputs": job["outputs"],
-        "job": {k: v for k, v in job.items() if not k.startswith("_")},
+        "needs_reply": False,
+        "open_questions": [],
+        "outputs": {},
+        "job": _public_job(job),
     }
+
+
+async def _execute_job_background(
+    job_id: str,
+    mesh: trimesh.Trimesh,
+    *,
+    stem: str,
+    jdir: Path,
+    fields: Dict[str, Any],
+    studio_advisor: Optional[Dict[str, Any]] = None,
+    source_mesh_path: Optional[Path] = None,
+    reference_photos: Optional[List[Dict[str, Any]]] = None,
+    part_filament: Optional[Dict[str, Any]] = None,
+    override_note: str = "",
+) -> None:
+    job = _JOBS.get(job_id)
+    if job is None:
+        return
+    job["status"] = "running"
+    job["stage"] = "Starting"
+    job["updated_at"] = _now_iso()
+
+    def _on_progress(stage: str, msg: str) -> None:
+        job["stage"] = stage
+        job["message"] = msg
+        job["updated_at"] = _now_iso()
+
+    try:
+        res = await _run_optimization_pipeline(
+            mesh,
+            stem=stem,
+            jdir=jdir,
+            fields=fields,
+            studio_advisor=studio_advisor,
+            source_mesh_path=source_mesh_path,
+            reference_photos=reference_photos,
+            part_filament=part_filament,
+            override_note=override_note,
+            progress_cb=_on_progress,
+        )
+        job.update({
+            "status": res["status"],
+            "stage": f"Simulation {res['outputs']['readiness_verdict']}",
+            "message": res["summary_text"].splitlines()[0],
+            "needs_reply": res["needs_reply"],
+            "open_questions": res["open_questions"],
+            "outputs": res["outputs"],
+            "plan": res["plan"],
+            "simulation": res["simulation"],
+            "artifacts": res["artifacts"],
+            "updated_at": _now_iso(),
+        })
+        job["messages"].append({"role": "assistant", "text": res["summary_text"]})
+    except Exception as exc:
+        err_txt = str(exc).strip() or type(exc).__name__
+        job.update({
+            "status": "failed",
+            "stage": "Failed",
+            "error": err_txt[:300],
+            "message": f"Print prep failed: {err_txt[:240]}",
+            "needs_reply": False,
+            "open_questions": [],
+            "updated_at": _now_iso(),
+        })
 
 
 @app.get("/jobs")
@@ -577,34 +683,32 @@ async def reply_job(job_id: str, payload: Dict[str, Any] = Body(...)) -> Dict[st
         job["updated_at"] = _now_iso()
         return {"ok": True, "job_id": job_id, "status": "completed", "outputs": job["outputs"]}
 
-    # Otherwise re-run optimization using operator notes
+    # Otherwise re-run optimization asynchronously using operator notes
     jdir = _safe_within(JOBS_DIR, JOBS_DIR / job_id)
     src_path = _safe_within(jdir, jdir / str(job.get("_source_mesh") or ""))
-    mesh = _load_mesh_from_file(src_path)
-    res = await _run_optimization_pipeline(
-        mesh,
-        stem=str(job.get("_stem") or "part"),
-        jdir=jdir,
-        fields=dict(job.get("_fields") or {}),
-        source_mesh_path=src_path,
-        reference_photos=job.get("_reference_photos"),
-        part_filament=job.get("_part_filament"),
-        override_note=msg,
-    )
+    mesh = await asyncio.to_thread(_load_mesh_from_file, src_path)
     job.update({
-        "status": res["status"],
-        "stage": f"Simulation {res['outputs']['readiness_verdict']}",
-        "message": res["summary_text"].splitlines()[0],
-        "needs_reply": res["needs_reply"],
-        "open_questions": res["open_questions"],
-        "outputs": res["outputs"],
-        "plan": res["plan"],
-        "simulation": res["simulation"],
-        "artifacts": res["artifacts"],
+        "status": "running",
+        "stage": "Re-running with operator notes",
+        "message": "Re-running orientation & simulation with operator notes...",
+        "needs_reply": False,
+        "open_questions": [],
         "updated_at": _now_iso(),
     })
-    job["messages"].append({"role": "assistant", "text": res["summary_text"]})
-    return {"ok": True, "job_id": job_id, "status": job["status"], "outputs": job["outputs"]}
+    _spawn_background_task(
+        _execute_job_background(
+            job_id,
+            mesh,
+            stem=str(job.get("_stem") or "part"),
+            jdir=jdir,
+            fields=dict(job.get("_fields") or {}),
+            source_mesh_path=src_path,
+            reference_photos=job.get("_reference_photos"),
+            part_filament=job.get("_part_filament"),
+            override_note=msg,
+        )
+    )
+    return {"ok": True, "job_id": job_id, "status": "running", "outputs": job["outputs"]}
 
 
 @app.get("/jobs/{job_id}/artifacts/{name}")

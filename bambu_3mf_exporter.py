@@ -15,6 +15,7 @@ from __future__ import annotations
 import functools
 import io
 import json
+import logging
 import os
 import re
 import shutil
@@ -27,7 +28,79 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import trimesh
 
+_logger = logging.getLogger(__name__)
+_BAMBU_PREFS_CONFIGURED = False
 _HEX_RGB_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
+
+
+def _ensure_bambu_headless_prefs_macos() -> None:
+    """Best-effort guard disabling macOS persistent-UI crash dialogs before headless BambuStudio CLI runs."""
+    global _BAMBU_PREFS_CONFIGURED
+    if _BAMBU_PREFS_CONFIGURED:
+        return
+    if sys.platform != "darwin" or "PYTEST_CURRENT_TEST" in os.environ:
+        return
+    if os.environ.get("ORBITSCAN_SKIP_SLICER_LAUNCH") == "1":
+        return
+    _BAMBU_PREFS_CONFIGURED = True
+    try:
+        subprocess.run(
+            ["defaults", "write", "com.bambulab.bambu-studio", "ApplePersistenceIgnoreState", "-bool", "YES"],
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+    except Exception:
+        pass
+
+
+def prepare_bambu_cli_profiles(
+    tdir: Path,
+    *,
+    settings: Dict[str, Any],
+    printer_preset: str,
+    part_filament: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Detect an allowlisted Bambu/Orca slicer and write flattened machine/process/filament JSONs."""
+    slicer = _detect_bbl_slicer()
+    if slicer is None:
+        return None
+    slicer_name, slicer_bin, bbl_root = slicer
+    tags, model_name = _resolve_preset_tags(printer_preset)
+    nozzle_s = _nozzle_str(settings.get("nozzle_mm", 0.4))
+    material = str(settings.get("material") or (part_filament or {}).get("material") or "PETG").upper()
+    layer_h = str(settings.get("layer_height_mm") or "0.20")
+
+    mach_leaf = _pick_machine_profile(bbl_root, tags, model_name, nozzle_s)
+    proc_leaf = _pick_process_profile(bbl_root, tags, layer_h, nozzle_s)
+    fil_leaf = _pick_filament_profile(bbl_root, tags, material, part_filament)
+    if not (mach_leaf and proc_leaf and fil_leaf):
+        return None
+
+    mach_flat = _flatten_bbl_profile(mach_leaf, bbl_root / "machine")
+    proc_flat = _flatten_bbl_profile(proc_leaf, bbl_root / "process")
+    fil_flat = _flatten_bbl_profile(fil_leaf, bbl_root / "filament")
+    proc_flat.update(build_process_overrides(proc_flat, settings))
+    if material not in ("PLA", "PVA"):
+        mach_flat["curr_bed_type"] = "Textured PEI Plate"
+    safe_color = _safe_hex_color((part_filament or {}).get("color_hex"))
+    if safe_color:
+        fil_flat["default_filament_colour"] = [safe_color]
+
+    mp, pp, fp = tdir / "machine.json", tdir / "process.json", tdir / "filament.json"
+    mp.write_text(json.dumps(mach_flat), encoding="utf-8")
+    pp.write_text(json.dumps(proc_flat), encoding="utf-8")
+    fp.write_text(json.dumps(fil_flat), encoding="utf-8")
+    return {
+        "slicer_name": slicer_name,
+        "slicer_bin": slicer_bin,
+        "machine_json": mp,
+        "process_json": pp,
+        "filament_json": fp,
+        "machine_preset": mach_leaf.name,
+        "process_preset": proc_leaf.name,
+        "filament_preset": fil_leaf.name,
+    }
 
 _INFILL_PATTERN_TO_BBL = {
     "gyroid": "gyroid",
@@ -393,40 +466,40 @@ def export_configured_3mf(
     portable_ps = build_bambu_project_settings(settings, printer_preset=printer_preset, part_filament=part_filament)
     safe_color = _safe_hex_color((part_filament or {}).get("color_hex"))
     skip_cli = os.environ.get("ORBITSCAN_SKIP_SLICER_LAUNCH") == "1" or "PYTEST_CURRENT_TEST" in os.environ
-    slicer = None if skip_cli else _detect_bbl_slicer()
 
-    if slicer is not None:
-        slicer_name, slicer_bin, bbl_root = slicer
-        tags, model_name = _resolve_preset_tags(printer_preset)
-        nozzle_s = _nozzle_str(settings.get("nozzle_mm", 0.4))
-        mach_leaf = _pick_machine_profile(bbl_root, tags, model_name, nozzle_s)
-        proc_leaf = _pick_process_profile(bbl_root, tags, str(settings.get("layer_height_mm") or "0.20"), nozzle_s)
-        fil_leaf = _pick_filament_profile(bbl_root, tags, str(settings.get("material") or "PETG"), part_filament)
-        if mach_leaf and proc_leaf and fil_leaf:
-            with tempfile.TemporaryDirectory(prefix="orbitscan_3mf_cfg_", dir=str(out_path.parent)) as td:
-                tdir = Path(td)
-                mach_flat = _flatten_bbl_profile(mach_leaf, bbl_root / "machine")
-                proc_flat = _flatten_bbl_profile(proc_leaf, bbl_root / "process")
-                fil_flat = _flatten_bbl_profile(fil_leaf, bbl_root / "filament")
-                proc_flat.update(build_process_overrides(proc_flat, settings))
-                if safe_color:
-                    fil_flat["default_filament_colour"] = [safe_color]
-                mp, pp, fp = tdir / "machine.json", tdir / "process.json", tdir / "filament.json"
-                mp.write_text(json.dumps(mach_flat), encoding="utf-8")
-                pp.write_text(json.dumps(proc_flat), encoding="utf-8")
-                fp.write_text(json.dumps(fil_flat), encoding="utf-8")
+    if not skip_cli:
+        with tempfile.TemporaryDirectory(prefix="orbitscan_3mf_cfg_", dir=str(out_path.parent)) as td:
+            tdir = Path(td)
+            prof = prepare_bambu_cli_profiles(
+                tdir,
+                settings=settings,
+                printer_preset=printer_preset,
+                part_filament=part_filament,
+            )
+            if prof is not None:
+                _ensure_bambu_headless_prefs_macos()
                 raw_3mf = tdir / "cli_out.3mf"
                 cmd = [
-                    str(slicer_bin),
+                    str(prof["slicer_bin"]),
+                    "--allow-mix-temp",
                     "--arrange", "1",
                     "--ensure-on-bed",
-                    "--load-settings", f"{mp};{pp}",
-                    "--load-filaments", str(fp),
-                    "--export-3mf", str(raw_3mf),
+                    "--load-settings", f"{prof['machine_json']};{prof['process_json']}",
+                    "--load-filaments", str(prof["filament_json"]),
+                    "--outputdir", str(tdir),
+                    "--export-3mf", "cli_out.3mf",
                     str(stl_path),
                 ]
                 try:
-                    res = subprocess.run(cmd, capture_output=True, text=True, timeout=90, shell=False, check=False)
+                    res = subprocess.run(
+                        cmd,
+                        cwd=str(tdir),
+                        capture_output=True,
+                        text=True,
+                        timeout=90,
+                        shell=False,
+                        check=False,
+                    )
                     if res.returncode == 0 and raw_3mf.is_file() and raw_3mf.stat().st_size > 0:
                         _inject_metadata_into_3mf(
                             raw_3mf,
@@ -437,14 +510,20 @@ def export_configured_3mf(
                         )
                         return {
                             "engine": "bambu_studio_cli",
-                            "slicer": slicer_name,
+                            "slicer": prof["slicer_name"],
                             "embedded_project_settings": True,
-                            "machine_preset": mach_leaf.name,
-                            "process_preset": proc_leaf.name,
-                            "filament_preset": fil_leaf.name,
+                            "machine_preset": prof["machine_preset"],
+                            "process_preset": prof["process_preset"],
+                            "filament_preset": prof["filament_preset"],
                         }
-                except Exception:
-                    pass
+                    _logger.warning(
+                        "%s CLI .3mf export exited %s: %s",
+                        prof["slicer_name"],
+                        res.returncode,
+                        (res.stderr or res.stdout or "")[-240:],
+                    )
+                except Exception as exc:
+                    _logger.warning("%s CLI .3mf export failed: %s", prof["slicer_name"], str(exc)[:240])
 
     # Portable fallback (always produces a valid .3mf with full project_settings.config + print_prep metadata)
     buf = io.BytesIO()

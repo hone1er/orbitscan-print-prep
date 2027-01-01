@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -363,30 +364,68 @@ def simulate_print_geometry(
 def simulate_with_local_slicer_cli(
     model_path: Path,
     work_dir: Path,
+    *,
+    settings: Optional[Dict[str, Any]] = None,
+    printer_preset: str = "",
+    part_filament: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Optional dry-run verification using an allowlisted local slicer CLI (`shell=False`)."""
+    """Optional dry-run verification using an allowlisted local slicer CLI (`shell=False`) with full profiles."""
     if os.environ.get("ORBITSCAN_SKIP_SLICER_LAUNCH") == "1" or "PYTEST_CURRENT_TEST" in os.environ:
         return {"ran": False, "reason": "skipped_in_test_mode"}
-    installed = [s for s in detect_allowlisted_slicers() if s["installed"] and s["path"]]
-    if not installed:
-        return {"ran": False, "reason": "no_local_slicer_cli"}
-    slicer = installed[0]
-    out_3mf = work_dir / f"{model_path.stem}_dryrun.gcode.3mf"
-    cmd = [str(slicer["path"]), "--slice", "0", "--export-3mf", str(out_3mf), str(model_path)]
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, shell=False, check=False)
-        if proc.returncode == 0 and out_3mf.is_file():
+    from bambu_3mf_exporter import _ensure_bambu_headless_prefs_macos, prepare_bambu_cli_profiles
+
+    eff_settings: Dict[str, Any] = dict(settings) if isinstance(settings, dict) else {}
+    eff_settings.setdefault("material", (part_filament or {}).get("material") or "PETG")
+    eff_settings.setdefault("nozzle_mm", 0.4)
+    eff_settings.setdefault("layer_height_mm", "0.20")
+    eff_preset = printer_preset or "Bambu Lab H2D / H2C (325x320)"
+
+    with tempfile.TemporaryDirectory(prefix="orbitscan_sim_slice_", dir=str(work_dir)) as td:
+        tdir = Path(td)
+        prof = prepare_bambu_cli_profiles(
+            tdir,
+            settings=eff_settings,
+            printer_preset=eff_preset,
+            part_filament=part_filament,
+        )
+        if prof is None:
+            return {"ran": False, "reason": "no_matching_slicer_profiles"}
+        _ensure_bambu_headless_prefs_macos()
+        out_3mf = tdir / "dryrun.gcode.3mf"
+        cmd = [
+            str(prof["slicer_bin"]),
+            "--allow-mix-temp",
+            "--arrange", "1",
+            "--ensure-on-bed",
+            "--load-settings", f"{prof['machine_json']};{prof['process_json']}",
+            "--load-filaments", str(prof["filament_json"]),
+            "--slice", "0",
+            "--outputdir", str(tdir),
+            "--export-3mf", "dryrun.gcode.3mf",
+            str(model_path),
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(tdir),
+                capture_output=True,
+                text=True,
+                timeout=90,
+                shell=False,
+                check=False,
+            )
+            if proc.returncode == 0 and out_3mf.is_file() and out_3mf.stat().st_size > 0:
+                return {
+                    "ran": True,
+                    "slicer": prof["slicer_name"],
+                    "sliced_bytes": out_3mf.stat().st_size,
+                    "ok": True,
+                }
             return {
                 "ran": True,
-                "slicer": slicer["name"],
-                "sliced_bytes": out_3mf.stat().st_size,
-                "ok": True,
+                "slicer": prof["slicer_name"],
+                "ok": False,
+                "reason": (proc.stderr or proc.stdout or f"exit {proc.returncode}")[:240],
             }
-        return {
-            "ran": True,
-            "slicer": slicer["name"],
-            "ok": False,
-            "reason": (proc.stderr or proc.stdout or f"exit {proc.returncode}")[:240],
-        }
-    except Exception as exc:
-        return {"ran": True, "slicer": slicer["name"], "ok": False, "reason": str(exc)[:240]}
+        except Exception as exc:
+            return {"ran": True, "slicer": prof["slicer_name"], "ok": False, "reason": str(exc)[:240]}
