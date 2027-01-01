@@ -532,6 +532,9 @@ def build_process_overrides(
     second: Dict[str, Any] = {}
     if release:
         pair = dict(pair or ZERO_GAP)
+        if release.get("base") != "release" and sup_key.startswith("tree"):
+            # Tree supports get no contact layers at their foot, so a body in the part's own material would weld to it.
+            pair["support_bottom_z_distance"] = str(settings.get("layer_height_mm") or "0.20")
         if "support_interface_speed" in pair:
             pair["support_interface_speed"] = _scale_list_setting(
                 proc_template.get("support_interface_speed"), pair["support_interface_speed"]

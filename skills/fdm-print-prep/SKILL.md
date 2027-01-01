@@ -13,7 +13,7 @@ Inspect all files staged in your current working directory (when available):
 - `input_part.stl` — original calibrated mesh geometry.
 - `orientation_comparison.png` — **2×2 visual comparison grid of the top 4 orientations** (`#0`–`#3`), each seen from above (left) and from below (right), color-coded with green bed contact, cyan upper visible faces, and amber/red overhangs, plus per-candidate metrics headers.
 - `orientation_preview.png` — 4-panel visual render (ISO, Front, Side, Top) of the baseline `#0` orientation.
-- `orientation_candidates.json` — scored candidate orientations with `extents_mm`, `bed_contact_mm2`, `hull_area_mm2`, `height_to_base_ratio`, `wobble_risk`, `overhang_45_pct`, `overhang_60_pct`, `outside_support_pct`, `layer_step_pct`, `sacrificial_fins`, `stabiliser_safety`, `support_waste_pct`, and `floating_islands`.
+- `orientation_candidates.json` — scored candidate orientations with `extents_mm`, `bed_contact_mm2`, `hull_area_mm2`, `height_to_base_ratio`, `wobble_risk`, `overhang_45_pct`, `overhang_60_pct`, `outside_support_pct`, `layer_step_pct`, `sacrificial_fins`, `stabiliser_safety`, `support_waste_pct`, and `separate_overhang_areas` (how many places need support, not loose pieces).
 - `part_context.json` — printer preset, **`nozzle_locked`** flag, **`baseline_settings`**, **`candidate_simulations`** (simulated verdicts, waste, time, and filament cost for the top 4 orientations), **`easy_release_supports`** (the second support material, or null), **`printer_context`** (loaded AMS/HT/external spools, `unidentified_slots` holding a spool whose type the printer does not know, and the nozzles it reports on the toolheads and in the rack), inherited filament details, quality goal, and install notes.
 - `reference_photo_*.jpg` (optional) — real-world photos of the scanned part to identify cosmetic/installed faces and load-bearing features.
 
@@ -58,7 +58,7 @@ Studio sets these together, from Bambu Studio's own table for the pair (`support
 | Support/raft interface | Default | the release material | the only layers that must let go |
 | Support/raft base | Default | the part's material | far fewer nozzle changes; Bambu advises against the interface filament here |
 | Top Z distance | 0.20–0.28 mm | **0** | nothing welds, so the underside can rest on solid support and print smooth |
-| Bottom Z distance | 0.2 mm | **0** | the same, where a support stands on the part |
+| Bottom Z distance | 0.2 mm | **one layer** under tree supports, **0** otherwise | tree supports have no contact layers at their foot, so their body would weld where it stands on the part |
 | Top interface spacing | 0.5 mm | **0** | a closed surface under the part |
 | Interface pattern | auto | **rectilinear interlaced** | layers of the contact material hold each other |
 | Top interface layers | 2 | **3** or more | one or two layers can tear |
@@ -104,7 +104,7 @@ Some of the best angles cannot stand on their own. Candidates labelled `+fins` a
 Always compare **at least the top 4 candidates** in `orientation_candidates.json`, `part_context.json`'s `candidate_simulations`, and `orientation_comparison.png` before picking `candidate_index`:
 1. Bed contact area, rim thickness, and first-layer stability (`bed_contact_mm2 / hull_area_mm2`).
 2. Outside surface protection (`outside_support_pct`, see above). This outranks filament and time.
-3. Overhang and bridge severity (`overhang_45_pct`, `overhang_60_pct`, `floating_islands`).
+3. Overhang and bridge severity (`overhang_45_pct`, `overhang_60_pct`, `separate_overhang_areas`).
 4. Internal cavities / recesses (whether `support_on_build_plate_only: true` would leave internal ledges unsupported).
 5. Layer-line anisotropy (align bending/tensile loads on brackets, tabs, bolt bosses, and snap-fits along **XY perimeters**, not across Z layers).
 6. Layer steps on the outside (`layer_step_pct`), which matter most for `max_quality`.
@@ -114,12 +114,13 @@ Summarize why the winning orientation beats the runners-up in `"orientation_comp
 
 ## Extra Support Beyond Default
 
-Do **not** blindly leave default `tree_slim` + `support_on_build_plate_only: true`. Explicitly evaluate:
-- **Internal overhangs / recesses / bosses above part floors:** set `"support_on_build_plate_only": false` and identify which region needs internal anchoring in `"extra_support_notes"`.
-- **Wide unsupported bridges, concave domes, or droopy PETG/TPU overhangs:** tighten `"support_threshold_deg"` (`25–30°`) and upgrade to `"tree_auto"` or `"normal_snug"`.
+Check whether the default `tree_slim` + `support_on_build_plate_only: true` reaches every overhang, and change only what it misses. Extra support costs hours and filament, so name the region that needs it in `"extra_support_notes"`.
+- **Branches bend.** A tree from the bed reaches around and into open-backed parts, so a slot or ledge above another part of the model is often held already. Measured on a 184 mm vented cover, bed-only slim trees held 90–99% of every slot lip.
+- **Overhangs inside a closed cavity or deep recess** that no branch can enter: set `"support_on_build_plate_only": false` and **keep `tree_slim`**. On that cover this held 98–100% in 8.9 h and 245 g; `tree_auto` took 10.5 h and 320 g.
+- **Concave domes or droopy PETG/TPU overhangs:** tighten `"support_threshold_deg"` (`25–30°`) first. Move to `"tree_auto"` or `"normal_snug"` only for a wide, flat underside that slim branches would leave uneven.
 - **Tall, slender, or heavy elevated masses:** use `"tree_strong"` (`"support_threshold_deg": 32`) for lateral anti-wobble bracing.
 - **Crisp flat horizontal ledges:** prefer `"normal_snug"` with tuned `"support_top_z_mm"` and `"support_interface_layers"` so tree trunks do not sag or waste filament.
-- **Zero-support eligibility:** select `"none"` only when `overhang_45_pct < 1.5%` and `floating_islands == 0`.
+- **Zero-support eligibility:** select `"none"` only when `overhang_45_pct < 1.5%` and `separate_overhang_areas == 0`.
 
 ## Brim & Bed Adhesion Policy
 

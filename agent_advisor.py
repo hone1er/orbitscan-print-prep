@@ -308,7 +308,7 @@ async def consult_workflow_agent(
             "support_waste_pct": c["support_waste_pct"],
             "overhang_45_pct": c.get("overhang_45_pct"),
             "overhang_60_pct": c.get("overhang_60_pct"),
-            "floating_islands": c.get("floating_islands"),
+            "separate_overhang_areas": c.get("floating_islands"),
             "fits_bed": c["fits_bed"],
         }
         for i, c in enumerate(candidates[:8])

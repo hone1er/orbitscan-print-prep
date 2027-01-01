@@ -566,13 +566,13 @@ def simulate_print_geometry(
     islands = int(orientation.get("floating_islands") or 0)
     if support_type == "none" and (float(orientation.get("overhang_45_pct") or 0.0) > 8.0 or islands > 0):
         o_status = "FAIL"
-        o_detail = f"Unsupported overhangs ({orientation['overhang_45_pct']:.1f}%) / {islands} island(s) with supports disabled."
+        o_detail = f"Unsupported overhangs ({orientation['overhang_45_pct']:.1f}%) / {islands} separate area(s) with supports disabled."
     elif max_overhang_jump_ratio > 3.5 and support_type == "none":
         o_status = "WARN"
         o_detail = f"Sharp layer area expansion ({max_overhang_jump_ratio:.1f}×) detected with no supports."
     else:
         o_status = "PASS"
-        o_detail = f"Supports ({support_type}) cover {orientation['overhang_45_pct']:.1f}% overhang area and {islands} island(s)."
+        o_detail = f"Supports ({support_type}) cover {orientation['overhang_45_pct']:.1f}% overhang area in {islands} separate area(s)."
     _add_check("overhang_support", "Overhang Support Coverage", o_status, o_detail)
 
     # 8. Bed adhesion & warping risk (thin-rim hollow covers, large PETG/ASA/ABS footprints)
@@ -604,8 +604,11 @@ def simulate_print_geometry(
     if (oh60 > 8.0 or islands >= 2) and on_plate_only and support_type != "none":
         es_status = "WARN"
         es_detail = (
-            f"High steep overhangs ({oh60:.1f}% >60°) / {islands} island(s) with build-plate-only supports; "
-            "verify internal ledges do not need internal supports (support_on_build_plate_only=false)."
+            f"Steep undersides ({oh60:.1f}% of the surface, in {islands} separate area(s)) are supported from the bed only. "
+            "Tree branches usually bend around to them; check in the slicer preview that every slot and recess is reached."
+            if support_type.startswith("tree")
+            else f"Steep undersides ({oh60:.1f}% of the surface, in {islands} separate area(s)) are supported from the bed only. "
+            "Ledges above another part of the model stay unsupported unless supports may also start on the part."
         )
     elif oh60 > 12.0 and support_type == "tree_slim" and sup_thresh > 32:
         es_status = "WARN"

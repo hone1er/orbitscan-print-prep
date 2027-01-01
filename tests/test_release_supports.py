@@ -110,6 +110,18 @@ def test_zero_gap_survives_every_later_change() -> None:
     assert plain["support_top_z_distance"] == "0.24" and "support_interface_filament" not in plain
 
 
+def test_tree_supports_do_not_weld_to_the_part_at_their_foot() -> None:
+    release, _ = materials.plan_release_support("auto", {"material": "PETG"}, _ctx(PLA_A1))
+    pair = {**materials.ZERO_GAP, "support_bottom_z_distance": "0"}
+
+    def foot_gap(support_type: str, base: str) -> str:
+        settings = _settings({**release, "base": base}, support_type=support_type, layer_height_mm="0.24")
+        return exporter.build_process_overrides({}, settings, pair=pair)["support_bottom_z_distance"]
+
+    assert foot_gap("tree_slim", "part") == foot_gap("tree_strong", "part") == "0.24"
+    assert foot_gap("tree_slim", "release") == foot_gap("normal_snug", "part") == "0"
+
+
 def test_no_second_material_when_the_pose_needs_no_supports() -> None:
     release, _ = materials.plan_release_support("auto", {"material": "PETG"}, _ctx(PLA_A1))
     assert "release_support" not in materials.apply_release_support({"support_type": "none"}, release)
