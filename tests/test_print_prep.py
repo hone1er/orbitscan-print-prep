@@ -612,3 +612,80 @@ def test_thin_cosmetic_shell_support_waste_warns_instead_of_fail(monkeypatch: py
     sw_heavy = next(c for c in sim_heavy["checks"] if c["id"] == "support_waste")
     assert sw_heavy["status"] == "FAIL"
     assert sim_heavy["verdict"] == "FAIL"
+
+
+def test_flatten_bbl_profile_resolves_include_and_seeds_multi_extruder_nozzles(tmp_path: Path) -> None:
+    import bambu_3mf_exporter
+
+    mach_dir = tmp_path / "machine"
+    mach_dir.mkdir()
+    (mach_dir / "common.json").write_text(
+        json.dumps({"name": "common", "gcode_flavor": "marlin"}),
+        encoding="utf-8",
+    )
+    (mach_dir / "start_tpl.json").write_text(
+        json.dumps({"name": "start_tpl", "machine_start_gcode": ";===== machine: H2C =====\nG28\n"}),
+        encoding="utf-8",
+    )
+    (mach_dir / "end_tpl.json").write_text(
+        json.dumps({"name": "end_tpl", "machine_end_gcode": "M400\n"}),
+        encoding="utf-8",
+    )
+    leaf = mach_dir / "h2c_leaf.json"
+    leaf.write_text(
+        json.dumps({
+            "name": "Bambu Lab H2C 0.4 nozzle",
+            "inherits": "common",
+            "include": ["start_tpl", "end_tpl"],
+            "extruder_max_nozzle_count": ["1", "6"],
+            "nozzle_diameter": ["0.4", "0.4"],
+            "default_nozzle_volume_type": ["Standard", "Standard"],
+        }),
+        encoding="utf-8",
+    )
+    bambu_3mf_exporter._index_dir_profiles.cache_clear()
+    flat = bambu_3mf_exporter._flatten_bbl_profile(leaf, mach_dir)
+    assert "inherits" not in flat
+    assert "include" not in flat
+    assert flat["gcode_flavor"] == "marlin"
+    assert "machine: H2C" in flat["machine_start_gcode"]
+    assert flat["machine_end_gcode"] == "M400\n"
+
+    # H2C -> 1 + 6 = 7 nozzle slots
+    bambu_3mf_exporter._seed_multi_extruder_nozzles(flat)
+    assert flat["extruder_nozzle_count"] == ["1", "6"]
+    assert flat["extruder_nozzle_slot"] == ["0", "1", "2", "3", "4", "5", "6"]
+    assert flat["extruder_nozzle_diameter"] == ["0.4"] * 7
+    assert flat["extruder_nozzle_volume_type"] == ["Standard"] * 7
+    assert flat["extruder_nozzle_stats"] == ["Standard#1", "Standard#6"]
+    assert flat["extruder_nozzle_stats_new"] == ["Standard#1", "Standard#6"]
+
+    # H2D -> 1 + 1 = 2 nozzle slots
+    h2d = {
+        "extruder_max_nozzle_count": ["1", "1"],
+        "nozzle_diameter": ["0.4", "0.4"],
+        "default_nozzle_volume_type": ["Standard", "Standard"],
+    }
+    bambu_3mf_exporter._seed_multi_extruder_nozzles(h2d)
+    assert h2d["extruder_nozzle_count"] == ["1", "1"]
+    assert h2d["extruder_nozzle_slot"] == ["0", "1"]
+    assert h2d["extruder_nozzle_diameter"] == ["0.4", "0.4"]
+    assert h2d["extruder_nozzle_stats"] == ["Standard#1", "Standard#1"]
+
+    # Single-extruder X1C untouched
+    x1c = {"extruder_max_nozzle_count": ["1"], "nozzle_diameter": ["0.4"]}
+    bambu_3mf_exporter._seed_multi_extruder_nozzles(x1c)
+    assert "extruder_nozzle_count" not in x1c
+    assert "extruder_nozzle_slot" not in x1c
+
+    # Portable project_settings includes multi-nozzle arrays for H2C/H2D
+    ps_h2c = bambu_3mf_exporter.build_bambu_project_settings(
+        {"material": "PETG", "nozzle_mm": 0.4}, printer_preset="Bambu Lab H2C"
+    )
+    assert ps_h2c["extruder_nozzle_count"] == ["1", "6"]
+    assert len(ps_h2c["extruder_nozzle_slot"]) == 7
+    ps_h2d = bambu_3mf_exporter.build_bambu_project_settings(
+        {"material": "PETG", "nozzle_mm": 0.4}, printer_preset="Bambu Lab H2D"
+    )
+    assert ps_h2d["extruder_nozzle_count"] == ["1", "1"]
+    assert len(ps_h2d["extruder_nozzle_slot"]) == 2

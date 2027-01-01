@@ -78,6 +78,7 @@ def prepare_bambu_cli_profiles(
         return None
 
     mach_flat = _flatten_bbl_profile(mach_leaf, bbl_root / "machine")
+    _seed_multi_extruder_nozzles(mach_flat)
     proc_flat = _flatten_bbl_profile(proc_leaf, bbl_root / "process")
     fil_flat = _flatten_bbl_profile(fil_leaf, bbl_root / "filament")
     proc_flat.update(build_process_overrides(proc_flat, settings))
@@ -223,21 +224,61 @@ def _index_dir_profiles(search_dir_str: str) -> Dict[str, Dict[str, Any]]:
 
 
 def _flatten_bbl_profile(leaf_path: Path, search_dir: Path) -> Dict[str, Any]:
+    """Flatten a Bambu/Orca profile recursively across both `inherits` and `include`."""
     by_name = _index_dir_profiles(str(search_dir))
-    chain: List[Dict[str, Any]] = []
+
+    def _resolve(obj: Dict[str, Any], seen: set[str]) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        parents: List[str] = []
+        inh = obj.get("inherits")
+        if isinstance(inh, str) and inh:
+            parents.append(inh)
+        inc = obj.get("include")
+        if isinstance(inc, list):
+            parents.extend(str(x) for x in inc if x)
+        elif isinstance(inc, str) and inc:
+            parents.append(inc)
+        for pname in parents:
+            if pname in seen or pname not in by_name:
+                continue
+            out.update(_resolve(by_name[pname], seen | {pname}))
+        out.update({k: v for k, v in obj.items() if k not in ("inherits", "include")})
+        return out
+
     cur = json.loads(leaf_path.read_text(encoding="utf-8"))
-    seen: set[str] = set()
-    while isinstance(cur, dict):
-        chain.append(cur)
-        inh = cur.get("inherits")
-        if not inh or str(inh) in seen or str(inh) not in by_name:
-            break
-        seen.add(str(inh))
-        cur = by_name[str(inh)]
-    merged: Dict[str, Any] = {}
-    for layer in reversed(chain):
-        merged.update(layer)
-    return merged
+    if not isinstance(cur, dict):
+        return {}
+    return _resolve(cur, {str(cur.get("name") or "")})
+
+
+def _seed_multi_extruder_nozzles(mach_flat: Dict[str, Any]) -> None:
+    """Populate multi-extruder nozzle arrays so Bambu Studio CLI accepts H2C/H2D `.3mf` re-slicing."""
+    raw_max = mach_flat.get("extruder_max_nozzle_count")
+    raw_dia = mach_flat.get("nozzle_diameter")
+    if isinstance(raw_max, list) and len(raw_max) > 1:
+        counts = [max(1, int(x)) for x in raw_max]
+    elif isinstance(raw_dia, list) and len(raw_dia) > 1:
+        counts = [1] * len(raw_dia)
+    else:
+        return
+    dias = raw_dia if isinstance(raw_dia, list) and raw_dia else ["0.4"] * len(counts)
+    raw_vols = mach_flat.get("default_nozzle_volume_type")
+    vols = raw_vols if isinstance(raw_vols, list) and raw_vols else ["Standard"] * len(counts)
+    exp_dias: List[str] = []
+    exp_vols: List[str] = []
+    stats: List[str] = []
+    for idx, cnt in enumerate(counts):
+        d = str(dias[idx] if idx < len(dias) else dias[-1])
+        v = str(vols[idx] if idx < len(vols) else vols[-1])
+        exp_dias.extend([d] * cnt)
+        exp_vols.extend([v] * cnt)
+        stats.append(f"{v}#{cnt}")
+    mach_flat["extruder_nozzle_count"] = [str(c) for c in counts]
+    mach_flat["extruder_nozzle_diameter"] = exp_dias
+    mach_flat["extruder_nozzle_volume_type"] = exp_vols
+    mach_flat["extruder_nozzle_slot"] = [str(k) for k in range(sum(counts))]
+    mach_flat["extruder_nozzle_stats"] = stats
+    mach_flat["extruder_nozzle_stats_new"] = list(stats)
 
 
 def _pick_machine_profile(bbl_root: Path, tags: Tuple[str, ...], model_name: str, nozzle_s: str) -> Optional[Path]:
@@ -400,7 +441,7 @@ def build_bambu_project_settings(
     color_hex = _safe_hex_color(pf.get("color_hex")) or "#64748B"
 
     proc_ov = build_process_overrides({}, settings)
-    return {
+    result: Dict[str, Any] = {
         "printer_model": model_name,
         "printer_settings_id": f"{model_name} {nozzle_s} nozzle",
         "nozzle_diameter": [nozzle_s, nozzle_s] if is_dual else [nozzle_s],
@@ -412,6 +453,10 @@ def build_bambu_project_settings(
         "textured_plate_temp": [str(int(settings.get("bed_temp_c") or 75))],
         **proc_ov,
     }
+    if is_dual:
+        result["extruder_max_nozzle_count"] = ["1", "6"] if "H2C" in model_name else ["1", "1"]
+        _seed_multi_extruder_nozzles(result)
+    return result
 
 
 def _inject_metadata_into_3mf(
