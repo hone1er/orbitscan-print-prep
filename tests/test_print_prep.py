@@ -214,6 +214,9 @@ def test_extension_http_contract_3mf_metadata_pause_and_security(
         assert r_rep.status_code == 200
         assert r_rep.json()["status"] == "completed"
         assert r_rep.json()["outputs"]["ready_to_print"] is True
+        assert r_rep.json()["outputs"]["readiness_verdict"] == "APPROVED"
+        assert r_rep.json()["outputs"]["operator_approved"] is True
+        assert r_rep.json()["outputs"]["simulated_verdict"] == "FAIL"
 
 
 def test_studio_advisor_proxy_ssrf_and_clamping(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -575,3 +578,37 @@ def test_simulate_with_local_slicer_cli_loads_full_profiles_and_textured_pei_for
     assert "--load-filaments" in seen["cmd"]
     assert "--slice" in seen["cmd"] and "0" in seen["cmd"]
     assert seen["bed_type"] == "Textured PEI Plate"
+
+
+def test_thin_cosmetic_shell_support_waste_warns_instead_of_fail(monkeypatch: pytest.MonkeyPatch) -> None:
+    box = trimesh.creation.box(extents=(120.0, 80.0, 6.0))
+    box.apply_translation([0.0, 0.0, 12.0])
+    ori = {
+        "label": "upright_+Z",
+        "extents_mm": [120.0, 80.0, 24.0],
+        "fits_bed": True,
+        "height_to_base_ratio": 0.3,
+        "overhang_45_pct": 35.0,
+        "overhang_60_pct": 12.0,
+        "bed_contact_mm2": 4500.0,
+        "floating_islands": 0,
+        "cosmetic_support_pct": 0.5,
+        "wobble_risk": "low",
+        "support_volume_cm3": 65.0,
+        "part_volume_cm3": 30.0,
+        "support_waste_pct": 65.0,
+    }
+    settings = slicer_advisor.recommend_slicer_settings(ori, material="PETG", quality_goal="max_quality")
+    sim_thin = print_simulator.simulate_print_geometry(box, ori, settings)
+    sw_thin = next(c for c in sim_thin["checks"] if c["id"] == "support_waste")
+    assert sw_thin["status"] == "WARN"
+    assert sim_thin["verdict"] != "FAIL"
+
+    # Heavy block with >45% support waste still FAILs
+    heavy_ori = {**ori, "support_volume_cm3": 260.0, "part_volume_cm3": 140.0}
+    heavy_box = trimesh.creation.box(extents=(120.0, 80.0, 24.0))
+    heavy_box.apply_translation([0.0, 0.0, 18.0])
+    sim_heavy = print_simulator.simulate_print_geometry(heavy_box, heavy_ori, settings)
+    sw_heavy = next(c for c in sim_heavy["checks"] if c["id"] == "support_waste")
+    assert sw_heavy["status"] == "FAIL"
+    assert sim_heavy["verdict"] == "FAIL"

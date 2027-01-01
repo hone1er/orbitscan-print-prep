@@ -282,8 +282,10 @@ def simulate_print_geometry(
         stab_detail = f"Stable (effective H/B={eff_h_to_b:.2f}, CoM margin={com_margin_with_brim:.1f} mm w/ {brim_mm:.0f} mm brim)."
     _add_check("stability_wobble", "Tall-Part Stability & Wobble", stab_status, stab_detail)
 
-    # 4. Support waste
-    if waste_pct > 45.0:
+    # 4. Support waste (thin low-profile cosmetic covers naturally use more tree support mass than solid blocks)
+    cos_pct = float(orientation.get("cosmetic_support_pct") or 0.0)
+    waste_fail_pct = 75.0 if (part_grams < 80.0 and cos_pct <= 5.0 and stab_status == "PASS") else 45.0
+    if waste_pct > waste_fail_pct:
         w_status = "FAIL"
         w_detail = f"Excessive support waste ({waste_pct:.1f}% of filament, {support_grams:.1f} g)."
     elif waste_pct > 28.0:
@@ -295,7 +297,6 @@ def simulate_print_geometry(
     _add_check("support_waste", "Support Efficiency", w_status, w_detail)
 
     # 5. Cosmetic surface exposure
-    cos_pct = float(orientation.get("cosmetic_support_pct") or 0.0)
     if cos_pct > 20.0:
         c_status = "FAIL"
         c_detail = f"{cos_pct:.1f}% of visible cosmetic area touches supports."

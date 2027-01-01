@@ -554,6 +554,7 @@ async def run_job(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
         "_fields": dict(fields),
         "_part_filament": part_filament,
         "_reference_photos": reference_photos,
+        "_studio_advisor": studio_advisor,
     }
     _JOBS[job_id] = job
     _spawn_background_task(
@@ -678,15 +679,27 @@ async def reply_job(job_id: str, payload: Dict[str, Any] = Body(...)) -> Dict[st
         job["status"] = "completed"
         job["needs_reply"] = False
         job["open_questions"] = []
-        job["outputs"]["ready_to_print"] = True
+        outputs = job.setdefault("outputs", {})
+        if outputs.get("readiness_verdict") and outputs.get("readiness_verdict") != "APPROVED":
+            outputs["simulated_verdict"] = outputs["readiness_verdict"]
+        outputs["readiness_verdict"] = "APPROVED"
+        outputs["operator_approved"] = True
+        outputs["ready_to_print"] = True
         job["message"] = "Approved by operator — ready for downstream handoff."
         job["updated_at"] = _now_iso()
-        return {"ok": True, "job_id": job_id, "status": "completed", "outputs": job["outputs"]}
+        return {"ok": True, "job_id": job_id, "status": "completed", "outputs": outputs}
 
     # Otherwise re-run optimization asynchronously using operator notes
     jdir = _safe_within(JOBS_DIR, JOBS_DIR / job_id)
     src_path = _safe_within(jdir, jdir / str(job.get("_source_mesh") or ""))
     mesh = await asyncio.to_thread(_load_mesh_from_file, src_path)
+    reply_advisor = (
+        payload.get("studio_advisor")
+        if isinstance(payload.get("studio_advisor"), dict)
+        else job.get("_studio_advisor")
+    )
+    if isinstance(payload.get("studio_advisor"), dict):
+        job["_studio_advisor"] = payload["studio_advisor"]
     job.update({
         "status": "running",
         "stage": "Re-running with operator notes",
@@ -702,6 +715,7 @@ async def reply_job(job_id: str, payload: Dict[str, Any] = Body(...)) -> Dict[st
             stem=str(job.get("_stem") or "part"),
             jdir=jdir,
             fields=dict(job.get("_fields") or {}),
+            studio_advisor=reply_advisor,
             source_mesh_path=src_path,
             reference_photos=job.get("_reference_photos"),
             part_filament=job.get("_part_filament"),
